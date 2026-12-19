@@ -1,0 +1,223 @@
+name: Release
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: SemVer to stamp. Leave empty to read a vX.Y.Z tag ref.
+        required: false
+        type: string
+        default: ""
+      allow_private_github_release:
+        description: >
+          Explicit override that allows publishing a GitHub Release from a
+          private or internal caller repository when PUBLISH_GITHUB_RELEASE=true.
+        required: false
+        type: boolean
+        default: false
+    outputs:
+      slug:
+        description: WordPress slug from .release.env
+        value: ${{ jobs.build.outputs.slug }}
+      version:
+        description: Normalized SemVer
+        value: ${{ jobs.build.outputs.version }}
+      zip_path:
+        description: Path to the release zip
+        value: ${{ jobs.build.outputs.zip_path }}
+      sha256_path:
+        description: Path to the zip checksum
+        value: ${{ jobs.build.outputs.sha256_path }}
+      bundle_path:
+        description: Path to the git bundle
+        value: ${{ jobs.build.outputs.bundle_path }}
+      publish_github_release:
+        description: Whether a GitHub Release was requested and allowed
+        value: ${{ jobs.build.outputs.should_publish }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+    outputs:
+      slug: ${{ steps.build.outputs.slug }}
+      version: ${{ steps.meta.outputs.version }}
+      zip_path: ${{ steps.build.outputs.zip_path }}
+      sha256_path: ${{ steps.build.outputs.sha256_path }}
+      bundle_path: ${{ steps.build.outputs.bundle_path }}
+      publish_github_release: ${{ steps.build.outputs.publish_github_release }}
+      should_publish: ${{ steps.publish.outputs.enabled }}
+      artifact: ${{ steps.meta.outputs.artifact }}
+    steps:
+      - name: Check out caller repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check out wp-release-tools
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .wp-release-tools
+          persist-credentials: false
+
+      - name: Resolve and validate version
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          # shellcheck source=/dev/null
+          source .wp-release-tools/bin/release-lib.sh
+
+          raw="${INPUT_VERSION}"
+          if [[ -z "$raw" ]]; then
+            if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+              raw="${GITHUB_REF_NAME}"
+            else
+              echo "No version input and this run is not a tag ref." >&2
+              echo "Pass workflow_call input version, or push a vX.Y.Z tag." >&2
+              exit 1
+            fi
+          fi
+
+          version="$(release_normalize_version "$raw")"
+          release_assert_semver "$version"
+
+          if [[ ! -f .release.env ]]; then
+            echo "Missing .release.env in the caller repository." >&2
+            exit 1
+          fi
+          release_load_config "$PWD"
+
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "slug=${RELEASE_CFG_SLUG}" >> "$GITHUB_OUTPUT"
+          echo "artifact=${RELEASE_CFG_SLUG}-${version}" >> "$GITHUB_OUTPUT"
+          echo "publish_github_release=${RELEASE_CFG_PUBLISH_GITHUB_RELEASE}" >> "$GITHUB_OUTPUT"
+          echo "allow_private_github_release=${RELEASE_CFG_ALLOW_PRIVATE_GITHUB_RELEASE}" >> "$GITHUB_OUTPUT"
+          echo "Resolved ${RELEASE_CFG_SLUG} ${version}"
+
+      - name: Build release
+        id: build
+        uses: ./.wp-release-tools/.github/actions/build-release
+        with:
+          version: ${{ steps.meta.outputs.version }}
+          repo: ${{ github.workspace }}
+          out-dir: dist
+          bundle: "true"
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.artifact }}
+          path: |
+            dist/${{ steps.meta.outputs.artifact }}.zip
+            dist/${{ steps.meta.outputs.artifact }}.zip.sha256
+            dist/${{ steps.meta.outputs.artifact }}.bundle
+            dist/${{ steps.meta.outputs.artifact }}.bundle.sha256
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Decide whether to publish a GitHub Release
+        id: publish
+        env:
+          PUBLISH_GITHUB_RELEASE: ${{ steps.build.outputs.publish_github_release }}
+          ALLOW_PRIVATE_INPUT: ${{ inputs.allow_private_github_release }}
+          ALLOW_PRIVATE_ENV: ${{ steps.meta.outputs.allow_private_github_release }}
+          REPO_VISIBILITY: ${{ github.event.repository.visibility }}
+        run: |
+          set -euo pipefail
+          enabled=false
+          visibility="${REPO_VISIBILITY:-}"
+          if [[ -z "$visibility" ]]; then
+            if [[ "${{ github.event.repository.private }}" == "true" ]]; then
+              visibility="private"
+            else
+              visibility="public"
+            fi
+          fi
+
+          allow_private=false
+          if [[ "$ALLOW_PRIVATE_INPUT" == "true" || "$ALLOW_PRIVATE_ENV" == "true" ]]; then
+            allow_private=true
+          fi
+
+          is_tag=false
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            is_tag=true
+          fi
+
+          if [[ "$PUBLISH_GITHUB_RELEASE" == "true" && "$is_tag" == "true" ]]; then
+            case "$visibility" in
+              public)
+                enabled=true
+                ;;
+              private|internal)
+                if [[ "$allow_private" == "true" ]]; then
+                  enabled=true
+                else
+                  echo "Skipping GitHub Release: ${GITHUB_REPOSITORY} is ${visibility}."
+                  echo "Set allow_private_github_release or ALLOW_PRIVATE_GITHUB_RELEASE=true to override."
+                fi
+                ;;
+              *)
+                echo "Skipping GitHub Release: unknown repository visibility '${visibility}'."
+                ;;
+            esac
+          else
+            echo "GitHub Release publish skipped (PUBLISH_GITHUB_RELEASE=${PUBLISH_GITHUB_RELEASE}, tag=${is_tag})."
+          fi
+
+          echo "enabled=${enabled}" >> "$GITHUB_OUTPUT"
+          echo "GitHub Release publish: ${enabled} (visibility=${visibility})"
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: needs.build.outputs.should_publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+          path: dist
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
+          SLUG: ${{ needs.build.outputs.slug }}
+          REPO_VISIBILITY: ${{ github.event.repository.visibility }}
+        run: |
+          set -euo pipefail
+          visibility="${REPO_VISIBILITY:-unknown}"
+          echo "Publishing ${SLUG} ${RELEASE_VERSION} for ${GITHUB_REPOSITORY} (${visibility})"
+
+          zip="dist/${SLUG}-${RELEASE_VERSION}.zip"
+          sha="dist/${SLUG}-${RELEASE_VERSION}.zip.sha256"
+          if [[ ! -f "$zip" || ! -f "$sha" ]]; then
+            echo "Missing zip or checksum in the downloaded artifact." >&2
+            exit 1
+          fi
+
+          # The git bundle stays in the Actions artifact for local backup sync.
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "$zip" "$sha" --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$GITHUB_REF_NAME" "$zip" "$sha" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "${SLUG} ${RELEASE_VERSION}" \
+              --notes "Release ${SLUG} ${RELEASE_VERSION}." \
+              --verify-tag
+          fi

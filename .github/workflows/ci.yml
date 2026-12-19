@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ShellCheck and tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Install shellcheck
+        run: |
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y shellcheck
+          fi
+          if ! command -v rsync >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y rsync
+          fi
+
+      - name: ShellCheck
+        run: |
+          set -euo pipefail
+          mapfile -t scripts < <(find bin tests -type f \( -name '*.sh' -o -name 'wp-*' \) | sort)
+          if [[ ${#scripts[@]} -eq 0 ]]; then
+            echo "No shell scripts found." >&2
+            exit 1
+          fi
+          shellcheck -x "${scripts[@]}"
+
+      - name: Run release tool tests
+        run: tests/test-release-tools.sh

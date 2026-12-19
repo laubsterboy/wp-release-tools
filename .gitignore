@@ -1,0 +1,8 @@
+/dist/
+/build/
+*.zip
+*.bundle
+*.sha256
+.DS_Store
+Thumbs.db
+*.log

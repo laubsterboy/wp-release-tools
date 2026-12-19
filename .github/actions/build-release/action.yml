@@ -1,0 +1,69 @@
+name: Build WordPress release
+description: >
+  Build a verified WordPress plugin or theme release zip (and optional git
+  bundle) using the scripts in this repository. Invokes bin/wp-build-release
+  through github.action_path so private caller repositories can use GitHub's
+  scoped runner token without a personal access token.
+
+inputs:
+  version:
+    description: SemVer to stamp. A leading v is stripped.
+    required: true
+  repo:
+    description: Product repository root. Defaults to the caller workspace.
+    required: false
+    default: "."
+  out-dir:
+    description: Artifact directory. Relative paths resolve against the repo root.
+    required: false
+    default: dist
+  bundle:
+    description: When true, also create and verify a full git bundle.
+    required: false
+    default: "false"
+
+outputs:
+  slug:
+    description: WordPress slug from .release.env
+    value: ${{ steps.build.outputs.slug }}
+  version:
+    description: Normalized SemVer that was stamped
+    value: ${{ steps.build.outputs.version }}
+  zip_path:
+    description: Absolute path to the release zip
+    value: ${{ steps.build.outputs.zip_path }}
+  sha256_path:
+    description: Absolute path to the zip checksum file
+    value: ${{ steps.build.outputs.sha256_path }}
+  bundle_path:
+    description: Absolute path to the git bundle, or empty when bundle is false
+    value: ${{ steps.build.outputs.bundle_path }}
+  publish_github_release:
+    description: PUBLISH_GITHUB_RELEASE from .release.env (true or false)
+    value: ${{ steps.build.outputs.publish_github_release }}
+
+runs:
+  using: composite
+  steps:
+    - name: Build release artifacts
+      id: build
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_REPO: ${{ inputs.repo }}
+        INPUT_OUT_DIR: ${{ inputs.out-dir }}
+        INPUT_BUNDLE: ${{ inputs.bundle }}
+      run: |
+        set -euo pipefail
+        action_root="$(cd "${{ github.action_path }}/../../.." && pwd)"
+        repo="${INPUT_REPO}"
+        if [[ "$repo" == "." ]]; then
+          repo="${GITHUB_WORKSPACE:-$PWD}"
+        fi
+        args=(--repo "$repo" --out-dir "$INPUT_OUT_DIR" --version "$INPUT_VERSION")
+        case "$INPUT_BUNDLE" in
+          true|TRUE|True|1|yes|YES)
+            args+=(--bundle)
+            ;;
+        esac
+        "${action_root}/bin/wp-build-release" "${args[@]}"
