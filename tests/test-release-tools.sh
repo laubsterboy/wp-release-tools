@@ -227,10 +227,12 @@ EOF
 
 assert_ok "semver accepts 1.10.0" release_assert_semver "1.10.0"
 assert_ok "semver accepts pre-release" release_assert_semver "1.0.0-rc.1"
+assert_ok "semver accepts beta pre-release" release_assert_semver "1.0.0-beta.1"
 assert_fail "semver rejects leading zero" release_assert_semver "01.0.0"
 assert_fail "semver rejects missing patch" release_assert_semver "1.0"
 assert_eq "$(release_normalize_version "v1.2.3")" "1.2.3" "normalize strips leading v"
 assert_eq "$(release_normalize_version "V2.0.0")" "2.0.0" "normalize strips leading V"
+assert_eq "$(release_normalize_version "v1.0.0-beta.1")" "1.0.0-beta.1" "normalize strips leading v from beta tag"
 
 assert_ok "slug accepts wp-rest-sync" release_assert_slug "wp-rest-sync"
 assert_fail "slug rejects uppercase" release_assert_slug "WP-Rest-Sync"
@@ -380,6 +382,18 @@ assert_ok "plugin build accepts positional vX.Y.Z" \
   "$BUILD" --repo "$plugin_dir" --out-dir "$plugin_out" v1.2.4
 assert_file "${plugin_out}/wp-rest-sync-1.2.4.zip" "positional tag version writes the zip"
 
+assert_ok "plugin build accepts 1.0.0-beta.1" \
+  "$BUILD" --repo "$plugin_dir" --version 1.0.0-beta.1 --out-dir "$plugin_out"
+assert_file "${plugin_out}/wp-rest-sync-1.0.0-beta.1.zip" "beta version writes the zip"
+beta_extract="${WORKDIR}/beta-extract"
+mkdir -p "$beta_extract"
+unzip -q "${plugin_out}/wp-rest-sync-1.0.0-beta.1.zip" -d "$beta_extract"
+assert_contains "$(cat "${beta_extract}/wp-rest-sync/wp-rest-sync.php")" "Version: 1.0.0-beta.1" "beta version is stamped into the plugin header"
+
+assert_ok "plugin build accepts positional v1.0.0-beta.1" \
+  "$BUILD" --repo "$plugin_dir" --out-dir "$plugin_out" v1.0.0-beta.1
+assert_file "${plugin_out}/wp-rest-sync-1.0.0-beta.1.zip" "v-prefixed beta tag writes the zip"
+
 # ---------------------------------------------------------------------------
 # Theme build: style.css, readme.txt, README.txt, package.json, composer.json
 # ---------------------------------------------------------------------------
@@ -396,6 +410,27 @@ assert_file "${theme_out}/infinitum-1.10.0.bundle" "theme bundle is written"
 assert_file "${theme_out}/infinitum-1.10.0.bundle.sha256" "theme bundle checksum is written"
 assert_ok "theme bundle verifies" git -C "$theme_dir" bundle verify "${theme_out}/infinitum-1.10.0.bundle"
 assert_ok "theme bundle checksum verifies" release_sha256_check "${theme_out}/infinitum-1.10.0.bundle.sha256"
+
+github_out="${WORKDIR}/github-output"
+: >"$github_out"
+assert_ok "theme build writes GitHub Actions outputs" \
+  env GITHUB_OUTPUT="$github_out" "$BUILD" --repo "$theme_dir" --version 1.10.0 --out-dir "$theme_out" --bundle
+github_outputs="$(cat "$github_out")"
+assert_contains "$github_outputs" "slug=infinitum" "GITHUB_OUTPUT includes slug"
+assert_contains "$github_outputs" "version=1.10.0" "GITHUB_OUTPUT includes version"
+assert_contains "$github_outputs" "artifact=infinitum-1.10.0" "GITHUB_OUTPUT includes artifact"
+assert_contains "$github_outputs" "zip_path=${theme_out}/infinitum-1.10.0.zip" "GITHUB_OUTPUT includes zip_path"
+assert_contains "$github_outputs" "sha256_path=${theme_out}/infinitum-1.10.0.zip.sha256" "GITHUB_OUTPUT includes sha256_path"
+assert_contains "$github_outputs" "bundle_path=${theme_out}/infinitum-1.10.0.bundle" "GITHUB_OUTPUT includes bundle_path"
+assert_contains "$github_outputs" "bundle_sha256_path=${theme_out}/infinitum-1.10.0.bundle.sha256" "GITHUB_OUTPUT includes bundle_sha256_path"
+
+plugin_github_out="${WORKDIR}/plugin-github-output"
+: >"$plugin_github_out"
+assert_ok "plugin build writes GitHub Actions outputs without a bundle" \
+  env GITHUB_OUTPUT="$plugin_github_out" "$BUILD" --repo "$plugin_dir" --version 1.2.3 --out-dir "$plugin_out"
+plugin_github_outputs="$(cat "$plugin_github_out")"
+assert_contains "$plugin_github_outputs" "artifact=wp-rest-sync-1.2.3" "plugin GITHUB_OUTPUT includes artifact"
+assert_contains "$plugin_github_outputs" $'bundle_sha256_path=\n' "plugin GITHUB_OUTPUT leaves bundle_sha256_path empty without --bundle"
 
 theme_extract="${WORKDIR}/theme-extract"
 mkdir -p "$theme_extract"
@@ -500,6 +535,26 @@ assert_fail "sync rejects a missing artifact directory" \
 # Help exits 0
 assert_ok "build --help exits 0" "$BUILD" --help
 assert_ok "sync --help exits 0" "$SYNC" --help
+
+# ---------------------------------------------------------------------------
+# Workflow contract: callers must be able to start the reusable workflow
+# ---------------------------------------------------------------------------
+
+release_workflow="${ROOT}/.github/workflows/release.yml"
+action_yml="${ROOT}/.github/actions/build-release/action.yml"
+release_workflow_text="$(cat "$release_workflow")"
+action_yml_text="$(cat "$action_yml")"
+
+assert_not_contains "$release_workflow_text" "job.workflow_repository" "release workflow does not use invalid job.workflow_repository"
+assert_not_contains "$release_workflow_text" "job.workflow_sha" "release workflow does not use invalid job.workflow_sha"
+assert_not_contains "$release_workflow_text" "contents: write" "release workflow does not request contents: write"
+assert_contains "$release_workflow_text" "contents: read" "release workflow requests contents: read"
+assert_contains "$release_workflow_text" "actions: write" "release workflow requests actions: write"
+assert_contains "$release_workflow_text" "laubsterboy/wp-release-tools/.github/actions/build-release@v1" "release workflow calls the published composite action"
+assert_contains "$action_yml_text" "required: false" "composite action version input is optional"
+assert_contains "$action_yml_text" "bundle_sha256_path" "composite action exposes bundle_sha256_path"
+assert_contains "$action_yml_text" "artifact" "composite action exposes artifact"
+assert_contains "$action_yml_text" 'github.action_path }}/../../..' "composite action invokes scripts through github.action_path"
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 if [[ "$FAIL" -ne 0 ]]; then

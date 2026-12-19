@@ -104,36 +104,25 @@ jobs:
 The reusable workflow has no required inputs. On a tag push it reads the
 SemVer from the `vX.Y.Z` (or `X.Y.Z`) ref. `workflow_dispatch` should pass
 `version`. The build job checks out the caller, builds with `--bundle`, and
-uploads the zip, checksum, and bundle as Actions artifacts.
+uploads the zip, zip checksum, bundle, and bundle checksum as Actions artifacts.
 
-Default `GITHUB_TOKEN` permissions stay `contents: read`. The reusable job
-adds `actions: write` so it can upload artifacts.
+Callers grant `contents: read` and `actions: write`. The reusable workflow
+requests only those permissions so artifact upload can succeed.
 
 ### GitHub Release publishing
 
-Publishing defaults to artifacts only.
+The reusable workflow builds and uploads Actions artifacts only. It does not
+create a GitHub Release. Current product callers keep
+`PUBLISH_GITHUB_RELEASE=false`.
 
-A GitHub Release is created only when all of the following are true:
+The git bundle is uploaded as an Actions artifact for local backup.
 
-1. `PUBLISH_GITHUB_RELEASE=true` in the caller's `.release.env`
-2. the run is a tag push
-3. the caller repository is **public**, or publishing was explicitly overridden
-   for a private/internal repository with workflow input
-   `allow_private_github_release: true` or `ALLOW_PRIVATE_GITHUB_RELEASE=true`
+## Repository visibility
 
-Callers that publish a GitHub Release must also grant `contents: write` to the
-reusable workflow. Current product callers keep `PUBLISH_GITHUB_RELEASE=false`.
-
-The git bundle is uploaded as an Actions artifact for local backup. It is not
-attached to a GitHub Release.
-
-## Private repository access
-
-`wp-release-tools` is private. Caller repositories owned by `laubsterboy` can
-use the reusable workflow and composite action only after this setting is
-enabled on **this** repository:
-
-**Settings → Actions → General → Access → Accessible from repositories owned by 'laubsterboy'**
+On a personal GitHub account, org-level private workflow sharing is not
+available, and public repositories such as `infinitum` cannot call private
+reusable workflows. Keep `laubsterboy/wp-release-tools` **public**. This
+repository holds only generic scripts and zero secrets or product code.
 
 The composite action runs `bin/wp-build-release` through
 `${{ github.action_path }}`, so the caller workflow can use GitHub's scoped
@@ -148,6 +137,13 @@ git checkout main
 git pull origin main
 git tag v1
 git push origin v1
+```
+
+After merging later updates, move the `v1` tag so callers pick up the new
+workflow and action:
+
+```bash
+git tag -f v1 main && git push -f origin v1
 ```
 
 Move the `v1` tag only when the reusable workflow contract stays compatible

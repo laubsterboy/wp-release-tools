@@ -2,13 +2,16 @@ name: Build WordPress release
 description: >
   Build a verified WordPress plugin or theme release zip (and optional git
   bundle) using the scripts in this repository. Invokes bin/wp-build-release
-  through github.action_path so private caller repositories can use GitHub's
+  through github.action_path so caller repositories can use GitHub's
   scoped runner token without a personal access token.
 
 inputs:
   version:
-    description: SemVer to stamp. A leading v is stripped.
-    required: true
+    description: >
+      SemVer to stamp. A leading v is stripped. Leave empty to read a
+      vX.Y.Z tag ref from GITHUB_REF_NAME.
+    required: false
+    default: ""
   repo:
     description: Product repository root. Defaults to the caller workspace.
     required: false
@@ -38,6 +41,12 @@ outputs:
   bundle_path:
     description: Absolute path to the git bundle, or empty when bundle is false
     value: ${{ steps.build.outputs.bundle_path }}
+  bundle_sha256_path:
+    description: Absolute path to the git bundle checksum, or empty when bundle is false
+    value: ${{ steps.build.outputs.bundle_sha256_path }}
+  artifact:
+    description: Artifact name in the form slug-version
+    value: ${{ steps.build.outputs.artifact }}
   publish_github_release:
     description: PUBLISH_GITHUB_RELEASE from .release.env (true or false)
     value: ${{ steps.build.outputs.publish_github_release }}
@@ -60,7 +69,17 @@ runs:
         if [[ "$repo" == "." ]]; then
           repo="${GITHUB_WORKSPACE:-$PWD}"
         fi
-        args=(--repo "$repo" --out-dir "$INPUT_OUT_DIR" --version "$INPUT_VERSION")
+        version="${INPUT_VERSION}"
+        if [[ -z "$version" ]]; then
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            version="${GITHUB_REF_NAME}"
+          else
+            echo "No version input and this run is not a tag ref." >&2
+            echo "Pass version, or push a vX.Y.Z tag." >&2
+            exit 1
+          fi
+        fi
+        args=(--repo "$repo" --out-dir "$INPUT_OUT_DIR" --version "$version")
         case "$INPUT_BUNDLE" in
           true|TRUE|True|1|yes|YES)
             args+=(--bundle)

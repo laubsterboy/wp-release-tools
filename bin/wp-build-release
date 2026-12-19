@@ -409,6 +409,7 @@ release_sha256_write "$archive" "$checksum"
 release_sha256_check "$checksum"
 
 bundle_path=""
+bundle_sha256_path=""
 if [[ "$MAKE_BUNDLE" -eq 1 ]]; then
   release_log "Creating full git bundle ${bundle}"
   git -C "$REPO" bundle create "$bundle" --all
@@ -420,6 +421,7 @@ if [[ "$MAKE_BUNDLE" -eq 1 ]]; then
   release_sha256_write "$bundle" "$bundle_checksum"
   release_sha256_check "$bundle_checksum"
   bundle_path="$bundle"
+  bundle_sha256_path="$bundle_checksum"
 fi
 
 release_log "Replaced ${DEV_VERSION} -> ${VERSION} in ${total} place(s)."
@@ -435,5 +437,6 @@ release_github_output "version" "$VERSION"
 release_github_output "zip_path" "$archive"
 release_github_output "sha256_path" "$checksum"
 release_github_output "bundle_path" "$bundle_path"
+release_github_output "bundle_sha256_path" "$bundle_sha256_path"
 release_github_output "publish_github_release" "$PUBLISH_GITHUB_RELEASE"
 release_github_output "artifact" "${SLUG}-${VERSION}"
