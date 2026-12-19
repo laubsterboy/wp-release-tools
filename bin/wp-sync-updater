@@ -1,0 +1,279 @@
+#!/usr/bin/env bash
+# Sync a pinned wordpress-product-updater drop-in into a product tree.
+#
+# Usage:
+#   wp-sync-updater
+#   wp-sync-updater --repo /path/to/plugin
+#   wp-sync-updater --repo /path/to/plugin --target-root /path/to/stage/slug
+#   wp-sync-updater --updater-source /path/to/wordpress-product-updater
+#
+# Reads UPDATER_VERSION, UPDATER_REPO, and UPDATER_DEST from .release.env.
+# When UPDATER_VERSION is empty, exits 0 without changing the tree.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=SCRIPTDIR/release-lib.sh
+source "${SCRIPT_DIR}/release-lib.sh"
+
+UPDATER_PLACEHOLDER="0.0.0-wordpress-product-updater"
+
+usage() {
+  cat <<'EOF'
+Usage: wp-sync-updater [options]
+
+Sync the pinned wordpress-product-updater drop-in into a product working tree
+or a custom target root.
+
+Options:
+  --repo DIR                 Product repository root (default: current directory).
+                             .release.env is read from this directory.
+  --target-root DIR          Destination root for UPDATER_DEST (default: --repo).
+                             wp-build-release passes the release staging directory.
+  --updater-source PATH|URL  Override UPDATER_REPO for offline or test use.
+                             Accepts a local git checkout, https://, or file://.
+  -h, --help                 Show this help.
+
+Reads .release.env at --repo:
+  UPDATER_VERSION=v1.2.3
+  UPDATER_REPO=laubsterboy/wordpress-product-updater
+  UPDATER_DEST=inc/updater
+
+When UPDATER_VERSION is empty, this command is a no-op.
+
+Copies only the updater/ payload into <target-root>/<UPDATER_DEST>, replacing
+any previous contents of that directory. Product-owned files outside
+UPDATER_DEST, such as inc/updater-config.php, are left untouched.
+
+Stamps 0.0.0-wordpress-product-updater in bootstrap.php with the normalized
+SemVer from UPDATER_VERSION.
+EOF
+}
+
+REPO="."
+TARGET_ROOT=""
+UPDATER_SOURCE=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --repo)
+      REPO="${2:-}"
+      if [[ -z "$REPO" ]]; then
+        release_die "Missing value for --repo"
+      fi
+      shift 2
+      ;;
+    --target-root)
+      TARGET_ROOT="${2:-}"
+      if [[ -z "$TARGET_ROOT" ]]; then
+        release_die "Missing value for --target-root"
+      fi
+      shift 2
+      ;;
+    --updater-source)
+      UPDATER_SOURCE="${2:-}"
+      if [[ -z "$UPDATER_SOURCE" ]]; then
+        release_die "Missing value for --updater-source"
+      fi
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --)
+      shift
+      break
+      ;;
+    -*)
+      release_error "Unknown argument: $1"
+      usage >&2
+      exit 2
+      ;;
+    *)
+      release_error "Unexpected extra argument: $1"
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [[ ! -d "$REPO" ]]; then
+  release_die "Repository directory does not exist: ${REPO}"
+fi
+REPO="$(cd "$REPO" && pwd)"
+
+if [[ -z "$TARGET_ROOT" ]]; then
+  TARGET_ROOT="$REPO"
+fi
+if [[ ! -d "$TARGET_ROOT" ]]; then
+  release_die "Target root does not exist: ${TARGET_ROOT}"
+fi
+TARGET_ROOT="$(cd "$TARGET_ROOT" && pwd)"
+
+release_load_config "$REPO"
+
+if [[ -z "$RELEASE_CFG_UPDATER_VERSION" ]]; then
+  release_log "UPDATER_VERSION is empty; skipping updater sync."
+  exit 0
+fi
+
+UPDATER_VERSION_RAW="$RELEASE_CFG_UPDATER_VERSION"
+UPDATER_VERSION="$(release_normalize_version "$UPDATER_VERSION_RAW")"
+release_assert_semver "$UPDATER_VERSION"
+UPDATER_DEST="$RELEASE_CFG_UPDATER_DEST"
+release_assert_updater_dest "$UPDATER_DEST"
+
+for cmd in git rsync grep perl find mktemp; do
+  release_require_cmd "$cmd"
+done
+
+resolve_clone_source() {
+  local source="$1"
+  if [[ -d "$source" ]]; then
+    printf 'file://%s\n' "$(cd "$source" && pwd)"
+    return 0
+  fi
+  if [[ "$source" == https://* || "$source" == file://* ]]; then
+    printf '%s\n' "$source"
+    return 0
+  fi
+  release_error "Invalid updater source: ${source}"
+  release_error "Use a local git checkout path, an https:// URL, or a file:// URL."
+  return 1
+}
+
+clone_updater_ref() {
+  local source="$1"
+  local dest="$2"
+  local ref="$3"
+  rm -rf "$dest"
+  GIT_TERMINAL_PROMPT=0 git -c advice.detachedHead=false clone --depth 1 --branch "$ref" -- "$source" "$dest"
+}
+
+CLONE_SOURCE=""
+if [[ -n "$UPDATER_SOURCE" ]]; then
+  CLONE_SOURCE="$(resolve_clone_source "$UPDATER_SOURCE")"
+else
+  CLONE_SOURCE="$(release_updater_clone_url "$RELEASE_CFG_UPDATER_REPO")"
+fi
+
+work_root="$(mktemp -d)"
+cleanup() {
+  if [[ -n "${work_root:-}" && -d "$work_root" ]]; then
+    rm -rf "$work_root"
+  fi
+}
+trap cleanup EXIT
+
+clone_dir="${work_root}/updater-src"
+tag_v="v${UPDATER_VERSION}"
+fetched=0
+
+release_log "Fetching updater ${UPDATER_VERSION_RAW} from ${CLONE_SOURCE}"
+
+if clone_updater_ref "$CLONE_SOURCE" "$clone_dir" "$tag_v"; then
+  fetched=1
+elif [[ "$UPDATER_VERSION_RAW" != "$tag_v" ]] && clone_updater_ref "$CLONE_SOURCE" "$clone_dir" "$UPDATER_VERSION_RAW"; then
+  fetched=1
+elif [[ "$UPDATER_VERSION" != "$tag_v" && "$UPDATER_VERSION" != "$UPDATER_VERSION_RAW" ]] && clone_updater_ref "$CLONE_SOURCE" "$clone_dir" "$UPDATER_VERSION"; then
+  fetched=1
+fi
+
+if [[ "$fetched" -ne 1 ]]; then
+  release_die "Could not fetch updater tag ${tag_v} or ${UPDATER_VERSION_RAW} from ${CLONE_SOURCE}"
+fi
+
+payload="${clone_dir}/updater"
+if [[ ! -d "$payload" ]]; then
+  release_die "Fetched updater repo is missing the updater/ payload directory."
+fi
+if [[ ! -f "${payload}/bootstrap.php" ]]; then
+  release_die "Fetched updater payload is missing updater/bootstrap.php."
+fi
+
+dest_parent="${TARGET_ROOT}"
+dest_rel_parent="$(dirname "$UPDATER_DEST")"
+if [[ "$dest_rel_parent" != "." ]]; then
+  dest_parent="${TARGET_ROOT}/${dest_rel_parent}"
+fi
+mkdir -p "$dest_parent"
+
+dest="${TARGET_ROOT}/${UPDATER_DEST}"
+
+# Refuse to write outside the target root if a parent path is a symlink.
+dest_parent_real="$(cd "$dest_parent" && pwd)"
+case "$dest_parent_real" in
+  "$TARGET_ROOT"|"$TARGET_ROOT"/*) ;;
+  *)
+    release_die "UPDATER_DEST resolves outside the target root: ${UPDATER_DEST}"
+    ;;
+esac
+
+release_log "Syncing updater payload into ${dest}"
+rm -rf "$dest"
+mkdir -p "$dest"
+rsync -a --exclude='.git/' --exclude='.git' "${payload}/" "${dest}/"
+
+bootstrap="${dest}/bootstrap.php"
+if [[ ! -f "$bootstrap" || -L "$bootstrap" ]]; then
+  release_die "Synced updater is missing ${UPDATER_DEST}/bootstrap.php"
+fi
+
+STAMP_FILE="$bootstrap" \
+STAMP_OLD="$UPDATER_PLACEHOLDER" \
+STAMP_NEW="$UPDATER_VERSION" \
+perl <<'PERL'
+use strict;
+use warnings;
+
+my $path = $ENV{STAMP_FILE};
+my $old  = $ENV{STAMP_OLD};
+my $new  = $ENV{STAMP_NEW};
+die "Missing stamp inputs\n" unless defined $path && defined $old && defined $new && length $old;
+
+open my $in, '<:raw', $path or die "read $path: $!";
+local $/;
+my $data = <$in>;
+close $in;
+$data = '' unless defined $data;
+
+my $out = '';
+my $start = 0;
+my $count = 0;
+while (1) {
+  my $at = index($data, $old, $start);
+  last if $at < 0;
+  $out .= substr($data, $start, $at - $start);
+  $out .= $new;
+  $start = $at + length($old);
+  $count++;
+}
+$out .= substr($data, $start);
+
+open my $fh, '>:raw', $path or die "write $path: $!";
+print {$fh} $out;
+close $fh or die "close $path: $!";
+PERL
+
+if [[ ! -f "$bootstrap" ]]; then
+  release_die "Updater bootstrap.php is missing after sync: ${bootstrap}"
+fi
+
+if grep -a -F -q -e "$UPDATER_PLACEHOLDER" "$bootstrap"; then
+  release_die "Updater bootstrap.php still contains ${UPDATER_PLACEHOLDER}"
+fi
+
+remaining=0
+while IFS= read -r -d '' file; do
+  if grep -a -F -q -e "$UPDATER_PLACEHOLDER" "$file"; then
+    release_error "Updater placeholder still present: ${file#"$TARGET_ROOT"/}"
+    remaining=1
+  fi
+done < <(find "$dest" -type f -print0)
+if [[ "$remaining" -ne 0 ]]; then
+  release_die "Synced updater still contains ${UPDATER_PLACEHOLDER}"
+fi
+
+release_log "Stamped ${UPDATER_PLACEHOLDER} -> ${UPDATER_VERSION} in ${UPDATER_DEST}/bootstrap.php"
+release_log "Updater ${UPDATER_VERSION} is ready at ${dest}"

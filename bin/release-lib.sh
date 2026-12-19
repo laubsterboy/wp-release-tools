@@ -1,5 +1,6 @@
 # shellcheck shell=bash
-# Shared helpers for wp-build-release and wp-sync-release-to-backup.
+# Shared helpers for wp-build-release, wp-sync-updater, and
+# wp-sync-release-to-backup.
 # Source this file. Do not execute it.
 
 # Guard against accidental execution.
@@ -65,6 +66,79 @@ release_assert_slug() {
   fi
 }
 
+# GitHub owner/repo slug, or an explicit https:// or file:// URL.
+release_assert_updater_repo() {
+  local repo="$1"
+  local slug_re='^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._-]+$'
+  local url_re='^(https://|file://)[^[:space:][:cntrl:]]+$'
+
+  if [[ -z "$repo" ]]; then
+    release_error "UPDATER_REPO is empty."
+    return 1
+  fi
+  if [[ "$repo" =~ $slug_re ]]; then
+    return 0
+  fi
+  if [[ "$repo" =~ $url_re ]]; then
+    return 0
+  fi
+  release_error "Invalid UPDATER_REPO: ${repo}"
+  release_error "Use owner/repo, an https:// URL, or a file:// URL."
+  return 1
+}
+
+# Safe relative path: non-empty, no leading slash, no .. segments.
+release_assert_safe_relative_path() {
+  local path="$1"
+  local remaining segment
+
+  if [[ -z "$path" ]]; then
+    release_error "Path is empty."
+    return 1
+  fi
+  if [[ "$path" == /* ]]; then
+    release_error "Path must be relative (no leading /): ${path}"
+    return 1
+  fi
+  if [[ "$path" == *\\* ]]; then
+    release_error "Path must not contain backslashes: ${path}"
+    return 1
+  fi
+
+  remaining="$path"
+  while [[ -n "$remaining" ]]; do
+    segment="${remaining%%/*}"
+    if [[ "$segment" == "$remaining" ]]; then
+      remaining=""
+    else
+      remaining="${remaining#*/}"
+    fi
+    if [[ -z "$segment" || "$segment" == "." || "$segment" == ".." ]]; then
+      release_error "Unsafe relative path: ${path}"
+      release_error "Use a non-empty relative path without '.' or '..' segments."
+      return 1
+    fi
+  done
+}
+
+release_assert_updater_dest() {
+  local dest="$1"
+  if ! release_assert_safe_relative_path "$dest"; then
+    release_error "Invalid UPDATER_DEST: ${dest}"
+    return 1
+  fi
+}
+
+# Convert UPDATER_REPO to a git clone URL. Slugs become GitHub HTTPS URLs.
+release_updater_clone_url() {
+  local repo="$1"
+  if [[ "$repo" == https://* || "$repo" == file://* ]]; then
+    printf '%s\n' "$repo"
+  else
+    printf 'https://github.com/%s.git\n' "$repo"
+  fi
+}
+
 release_is_valid_env_key() {
   local key="$1"
   local re='^[A-Za-z_][A-Za-z0-9_]*$'
@@ -101,11 +175,17 @@ release_parse_env_file() {
   local file="$1"
   local line key value lineno=0
   local trimmed
+  local updater_repo_set=0
+  local updater_dest_set=0
+  local updater_version_normalized
 
   RELEASE_CFG_SLUG=""
   RELEASE_CFG_DEV_VERSION_PLACEHOLDER=""
   RELEASE_CFG_PUBLISH_GITHUB_RELEASE="false"
   RELEASE_CFG_ALLOW_PRIVATE_GITHUB_RELEASE="false"
+  RELEASE_CFG_UPDATER_REPO="laubsterboy/wordpress-product-updater"
+  RELEASE_CFG_UPDATER_VERSION=""
+  RELEASE_CFG_UPDATER_DEST="inc/updater"
 
   if [[ ! -f "$file" ]]; then
     release_error "Missing release config: ${file}"
@@ -161,6 +241,17 @@ release_parse_env_file() {
       ALLOW_PRIVATE_GITHUB_RELEASE)
         RELEASE_CFG_ALLOW_PRIVATE_GITHUB_RELEASE="$value"
         ;;
+      UPDATER_REPO)
+        RELEASE_CFG_UPDATER_REPO="$value"
+        updater_repo_set=1
+        ;;
+      UPDATER_VERSION)
+        RELEASE_CFG_UPDATER_VERSION="$value"
+        ;;
+      UPDATER_DEST)
+        RELEASE_CFG_UPDATER_DEST="$value"
+        updater_dest_set=1
+        ;;
       *)
         release_warn "${file}:${lineno}: ignoring unknown key ${key}"
         ;;
@@ -205,6 +296,30 @@ release_parse_env_file() {
       return 1
       ;;
   esac
+
+  if [[ "$updater_repo_set" -eq 1 && -z "$RELEASE_CFG_UPDATER_REPO" ]]; then
+    RELEASE_CFG_UPDATER_REPO="laubsterboy/wordpress-product-updater"
+  fi
+  if ! release_assert_updater_repo "$RELEASE_CFG_UPDATER_REPO"; then
+    release_error "${file}: invalid UPDATER_REPO"
+    return 1
+  fi
+
+  if [[ -n "$RELEASE_CFG_UPDATER_VERSION" ]]; then
+    updater_version_normalized="$(release_normalize_version "$RELEASE_CFG_UPDATER_VERSION")"
+    if ! release_assert_semver "$updater_version_normalized"; then
+      release_error "${file}: UPDATER_VERSION must be SemVer (optional leading v)"
+      return 1
+    fi
+  fi
+
+  if [[ "$updater_dest_set" -eq 1 ]]; then
+    RELEASE_CFG_UPDATER_DEST="${RELEASE_CFG_UPDATER_DEST%/}"
+  fi
+  if ! release_assert_updater_dest "$RELEASE_CFG_UPDATER_DEST"; then
+    release_error "${file}: invalid UPDATER_DEST"
+    return 1
+  fi
 }
 
 release_load_config() {
