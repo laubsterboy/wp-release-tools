@@ -32,6 +32,7 @@ From a product repository root:
 wp-build-release --version 1.10.0
 wp-build-release --version v1.10.0 --bundle
 wp-build-release --repo /path/to/plugin 1.2.3 --out-dir dist
+wp-sync-updater
 ```
 
 `wp-build-release` reads `.release.env`, stages a clean copy of the repository,
@@ -52,6 +53,8 @@ lines only. It does not `source` or `eval` the file.
 SLUG=wp-rest-sync
 DEV_VERSION_PLACEHOLDER=0.0.0-wp-rest-sync
 PUBLISH_GITHUB_RELEASE=false
+UPDATER_VERSION=v1.2.3
+UPDATER_DEST=inc/updater
 ```
 
 | Key | Required | Notes |
@@ -60,6 +63,9 @@ PUBLISH_GITHUB_RELEASE=false
 | `DEV_VERSION_PLACEHOLDER` | yes | Hyphenated SemVer pre-release such as `0.0.0-<slug>` |
 | `PUBLISH_GITHUB_RELEASE` | no | Defaults to `false` |
 | `ALLOW_PRIVATE_GITHUB_RELEASE` | no | Explicit override for private/internal repos; defaults to `false` |
+| `UPDATER_VERSION` | no | SemVer of [`laubsterboy/wordpress-product-updater`](https://github.com/laubsterboy/wordpress-product-updater) to pin. A leading `v` is allowed. Empty or omitted skips updater sync and injection |
+| `UPDATER_REPO` | no | Defaults to `laubsterboy/wordpress-product-updater`. Accepts `owner/repo`, an `https://` URL, or a `file://` URL |
+| `UPDATER_DEST` | no | Relative drop-in directory. Defaults to `inc/updater`. Must not be absolute or contain `..` |
 
 Optional matching quotes are stripped. Comments and blank lines are ignored.
 Invalid keys are rejected. Keep `/.release.env` in `.distignore` so the file
@@ -68,6 +74,40 @@ does not ship in the zip.
 The hyphen in the placeholder matters. `0.0.0-wp-rest-sync` is a SemVer
 pre-release, so update servers accept a development install and PHP
 `version_compare` treats it as older than a real release.
+
+Product repos such as `wordpress-product-manager` can omit `UPDATER_VERSION`.
+Repos that ship the updater, such as `infinitum`, `wp-content-aware`, and
+`wp-rest-sync`, pin a tag and keep the drop-in out of git:
+
+```gitignore
+/inc/updater/
+```
+
+Keep product-owned files such as `inc/updater-config.php` outside
+`UPDATER_DEST`. Add `/inc/updater/` to `.distignore` as well if a local
+`wp-sync-updater` copy should not be packed from the working tree; the
+release build injects the pinned tag either way.
+
+## `wp-sync-updater`
+
+`wp-sync-updater` copies the pinned `updater/` payload into the local working
+tree for `wp-env` and PHPUnit. It reads `.release.env`, fetches
+`v<semver>` (or the exact `UPDATER_VERSION` ref), replaces
+`<UPDATER_DEST>/`, and stamps `0.0.0-wordpress-product-updater` in
+`bootstrap.php` with the normalized SemVer.
+
+```bash
+wp-sync-updater
+wp-sync-updater --repo /path/to/plugin
+wp-sync-updater --updater-source /path/to/wordpress-product-updater
+```
+
+`--target-root` writes the drop-in somewhere other than `--repo`.
+`wp-build-release` uses that flag to inject the updater into the release
+staging directory after `.distignore` and before the zip is created, so the
+zip always contains the pinned tag even when `UPDATER_DEST` is gitignored.
+`--updater-source` and `WP_UPDATER_SOURCE` override `UPDATER_REPO` for
+offline or test builds.
 
 ## Caller workflow
 
@@ -178,7 +218,7 @@ The bundle files are copied when they are present in the artifact directory.
 ## Tests
 
 ```bash
-shellcheck -x bin/release-lib.sh bin/wp-build-release bin/wp-sync-release-to-backup tests/test-release-tools.sh
+shellcheck -x bin/release-lib.sh bin/wp-build-release bin/wp-sync-updater bin/wp-sync-release-to-backup tests/test-release-tools.sh
 tests/test-release-tools.sh
 ```
 

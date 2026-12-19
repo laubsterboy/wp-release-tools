@@ -8,6 +8,8 @@
 #
 # Reads SLUG, DEV_VERSION_PLACEHOLDER, and optional PUBLISH_GITHUB_RELEASE
 # from .release.env at the repository root. Does not modify the working tree.
+# When UPDATER_VERSION is set, injects the pinned updater drop-in into the
+# staging directory before zipping.
 
 set -euo pipefail
 
@@ -27,6 +29,9 @@ Options:
   --out-dir DIR        Artifact directory (default: dist). Relative paths are
                        resolved against the repository root.
   --bundle             Also create and verify <slug>-<version>.bundle.
+  --updater-source PATH|URL
+                       Override UPDATER_REPO when injecting the pinned updater.
+                       Also accepted via the WP_UPDATER_SOURCE environment variable.
   -h, --help           Show this help.
 
 VERSION may also be passed as a positional argument or as a tag such as v1.10.0.
@@ -35,6 +40,8 @@ Reads .release.env at the repository root:
   SLUG=example-plugin
   DEV_VERSION_PLACEHOLDER=0.0.0-example-plugin
   PUBLISH_GITHUB_RELEASE=false
+  UPDATER_VERSION=v1.2.3
+  UPDATER_DEST=inc/updater
 
 Writes:
   <out-dir>/<slug>-<version>.zip
@@ -48,6 +55,7 @@ REPO="."
 VERSION=""
 OUT_DIR="dist"
 MAKE_BUNDLE=0
+UPDATER_SOURCE="${WP_UPDATER_SOURCE:-}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -75,6 +83,13 @@ while [[ $# -gt 0 ]]; do
     --bundle)
       MAKE_BUNDLE=1
       shift
+      ;;
+    --updater-source)
+      UPDATER_SOURCE="${2:-}"
+      if [[ -z "$UPDATER_SOURCE" ]]; then
+        release_die "Missing value for --updater-source"
+      fi
+      shift 2
       ;;
     -h|--help)
       usage
@@ -335,6 +350,29 @@ while IFS= read -r -d '' file; do
 done < <(find "$REPO" \( -name .git -o -name dist -o -name build -o -name .wp-release-tools \) -prune -o -type f -print0)
 if [[ "$placeholder_still_in_source" -ne 1 ]]; then
   release_warn "The working tree no longer contains ${DEV_VERSION}. The build stamps a staging copy only."
+fi
+
+# Inject the pinned updater after distignore so gitignored drop-in files still
+# ship in the zip. Product-owned files outside UPDATER_DEST stay untouched.
+if [[ -n "$RELEASE_CFG_UPDATER_VERSION" ]]; then
+  updater_sync_args=(--repo "$REPO" --target-root "$stage")
+  if [[ -n "$UPDATER_SOURCE" ]]; then
+    updater_sync_args+=(--updater-source "$UPDATER_SOURCE")
+  fi
+  "${SCRIPT_DIR}/wp-sync-updater" "${updater_sync_args[@]}"
+
+  updater_bootstrap="${stage}/${RELEASE_CFG_UPDATER_DEST}/bootstrap.php"
+  if [[ ! -f "$updater_bootstrap" ]]; then
+    release_die "Updater injection failed: missing ${RELEASE_CFG_UPDATER_DEST}/bootstrap.php in the staging directory."
+  fi
+  if grep -a -F -q -e "0.0.0-wordpress-product-updater" "$updater_bootstrap"; then
+    release_die "Updater injection failed: ${RELEASE_CFG_UPDATER_DEST}/bootstrap.php is not stamped."
+  fi
+  updater_stamped_version="$(release_normalize_version "$RELEASE_CFG_UPDATER_VERSION")"
+  if ! grep -a -F -q -e "$updater_stamped_version" "$updater_bootstrap"; then
+    release_die "Updater injection failed: ${RELEASE_CFG_UPDATER_DEST}/bootstrap.php is missing stamped version ${updater_stamped_version}."
+  fi
+  release_log "Injected updater ${updater_stamped_version} into ${RELEASE_CFG_UPDATER_DEST}"
 fi
 
 (

@@ -7,6 +7,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LIB="${ROOT}/bin/release-lib.sh"
 BUILD="${ROOT}/bin/wp-build-release"
 SYNC="${ROOT}/bin/wp-sync-release-to-backup"
+SYNC_UPDATER="${ROOT}/bin/wp-sync-updater"
 
 # shellcheck source=SCRIPTDIR/../bin/release-lib.sh
 source "$LIB"
@@ -221,6 +222,28 @@ EOF
   git -C "$dir" commit -q -m "theme fixture"
 }
 
+write_updater_fixture() {
+  local dir="$1"
+  git_init_repo "$dir"
+  mkdir -p "${dir}/updater"
+  cat >"${dir}/updater/bootstrap.php" <<'EOF'
+<?php
+/**
+ * wordpress-product-updater drop-in.
+ * Version: 0.0.0-wordpress-product-updater
+ */
+define('WORDPRESS_PRODUCT_UPDATER_VERSION', '0.0.0-wordpress-product-updater');
+EOF
+  cat >"${dir}/updater/class-updater.php" <<'EOF'
+<?php
+// pinned updater payload
+EOF
+  printf 'do not copy\n' >"${dir}/README.md"
+  git -C "$dir" add -A
+  git -C "$dir" commit -q -m "updater fixture"
+  git -C "$dir" tag v1.2.3
+}
+
 # ---------------------------------------------------------------------------
 # Library: semver, slug, sha256
 # ---------------------------------------------------------------------------
@@ -285,6 +308,86 @@ DEV_VERSION_PLACEHOLDER=0.0.0-wp-content-aware
 EOF
 assert_ok "parser defaults PUBLISH_GITHUB_RELEASE to false" release_parse_env_file "$env_default"
 assert_eq "$RELEASE_CFG_PUBLISH_GITHUB_RELEASE" "false" "optional publish flag defaults to false"
+assert_eq "$RELEASE_CFG_UPDATER_REPO" "laubsterboy/wordpress-product-updater" "parser defaults UPDATER_REPO"
+assert_eq "$RELEASE_CFG_UPDATER_VERSION" "" "parser defaults UPDATER_VERSION to empty"
+assert_eq "$RELEASE_CFG_UPDATER_DEST" "inc/updater" "parser defaults UPDATER_DEST to inc/updater"
+
+env_updater_ok="${WORKDIR}/updater-ok.env"
+cat >"$env_updater_ok" <<'EOF'
+SLUG=wp-rest-sync
+DEV_VERSION_PLACEHOLDER=0.0.0-wp-rest-sync
+UPDATER_REPO=laubsterboy/wordpress-product-updater
+UPDATER_VERSION=v1.2.3
+UPDATER_DEST=inc/updater
+EOF
+assert_ok "parser accepts updater keys with a v-prefixed version" release_parse_env_file "$env_updater_ok"
+assert_eq "$RELEASE_CFG_UPDATER_REPO" "laubsterboy/wordpress-product-updater" "parser reads UPDATER_REPO slug"
+assert_eq "$RELEASE_CFG_UPDATER_VERSION" "v1.2.3" "parser reads v-prefixed UPDATER_VERSION"
+assert_eq "$RELEASE_CFG_UPDATER_DEST" "inc/updater" "parser reads UPDATER_DEST"
+
+env_updater_plain="${WORKDIR}/updater-plain.env"
+cat >"$env_updater_plain" <<'EOF'
+SLUG=wp-rest-sync
+DEV_VERSION_PLACEHOLDER=0.0.0-wp-rest-sync
+UPDATER_VERSION=1.2.3
+UPDATER_REPO=https://github.com/laubsterboy/wordpress-product-updater.git
+UPDATER_DEST="lib/updater"
+EOF
+assert_ok "parser accepts unprefixed UPDATER_VERSION and an https URL" release_parse_env_file "$env_updater_plain"
+assert_eq "$RELEASE_CFG_UPDATER_VERSION" "1.2.3" "parser reads unprefixed UPDATER_VERSION"
+assert_eq "$RELEASE_CFG_UPDATER_REPO" "https://github.com/laubsterboy/wordpress-product-updater.git" "parser reads https UPDATER_REPO"
+assert_eq "$RELEASE_CFG_UPDATER_DEST" "lib/updater" "parser strips quotes from UPDATER_DEST"
+
+env_updater_file="${WORKDIR}/updater-file.env"
+cat >"$env_updater_file" <<'EOF'
+SLUG=wp-rest-sync
+DEV_VERSION_PLACEHOLDER=0.0.0-wp-rest-sync
+UPDATER_REPO=file:///tmp/wordpress-product-updater
+UPDATER_VERSION=1.0.0
+EOF
+assert_ok "parser accepts a file:// UPDATER_REPO" release_parse_env_file "$env_updater_file"
+
+env_updater_bad_repo="${WORKDIR}/updater-bad-repo.env"
+cat >"$env_updater_bad_repo" <<'EOF'
+SLUG=wp-rest-sync
+DEV_VERSION_PLACEHOLDER=0.0.0-wp-rest-sync
+UPDATER_REPO=http://example.test/updater.git
+UPDATER_VERSION=1.2.3
+EOF
+assert_fail "parser rejects a non-https, non-file UPDATER_REPO" release_parse_env_file "$env_updater_bad_repo"
+
+env_updater_bad_version="${WORKDIR}/updater-bad-version.env"
+cat >"$env_updater_bad_version" <<'EOF'
+SLUG=wp-rest-sync
+DEV_VERSION_PLACEHOLDER=0.0.0-wp-rest-sync
+UPDATER_VERSION=not-a-version
+EOF
+assert_fail "parser rejects an invalid UPDATER_VERSION" release_parse_env_file "$env_updater_bad_version"
+
+env_updater_traversal="${WORKDIR}/updater-traversal.env"
+cat >"$env_updater_traversal" <<'EOF'
+SLUG=wp-rest-sync
+DEV_VERSION_PLACEHOLDER=0.0.0-wp-rest-sync
+UPDATER_VERSION=1.2.3
+UPDATER_DEST=../outside
+EOF
+assert_fail "parser rejects UPDATER_DEST path traversal" release_parse_env_file "$env_updater_traversal"
+
+env_updater_abs="${WORKDIR}/updater-abs.env"
+cat >"$env_updater_abs" <<'EOF'
+SLUG=wp-rest-sync
+DEV_VERSION_PLACEHOLDER=0.0.0-wp-rest-sync
+UPDATER_DEST=/tmp/updater
+EOF
+assert_fail "parser rejects an absolute UPDATER_DEST" release_parse_env_file "$env_updater_abs"
+
+assert_ok "updater repo slug is accepted" release_assert_updater_repo "laubsterboy/wordpress-product-updater"
+assert_ok "https updater repo is accepted" release_assert_updater_repo "https://github.com/laubsterboy/wordpress-product-updater.git"
+assert_ok "file updater repo is accepted" release_assert_updater_repo "file:///tmp/updater"
+assert_fail "updater repo rejects owner without repo" release_assert_updater_repo "laubsterboy"
+assert_fail "safe path rejects ../outside" release_assert_safe_relative_path "../outside"
+assert_fail "safe path rejects nested traversal" release_assert_safe_relative_path "inc/../../outside"
+assert_ok "safe path accepts inc/updater" release_assert_safe_relative_path "inc/updater"
 
 env_bad_key="${WORKDIR}/bad-key.env"
 cat >"$env_bad_key" <<'EOF'
@@ -532,9 +635,123 @@ assert_fail "sync rejects a missing backup root" \
 assert_fail "sync rejects a missing artifact directory" \
   "$SYNC" --repo "$plugin_dir" --version 1.2.3 --from-dir "${WORKDIR}/no-artifacts" --backup-dir "$backup_root"
 
+# ---------------------------------------------------------------------------
+# Updater sync and build-time injection
+# ---------------------------------------------------------------------------
+
+updater_src="${WORKDIR}/wordpress-product-updater"
+write_updater_fixture "$updater_src"
+
+updater_plugin="${WORKDIR}/updater-plugin"
+write_plugin_fixture "$updater_plugin" "updater-plugin" "0.0.0-updater-plugin" "readme.txt"
+mkdir -p "${updater_plugin}/inc/updater"
+cat >"${updater_plugin}/.release.env" <<EOF
+SLUG=updater-plugin
+DEV_VERSION_PLACEHOLDER=0.0.0-updater-plugin
+PUBLISH_GITHUB_RELEASE=false
+UPDATER_REPO=file://${updater_src}
+UPDATER_VERSION=v1.2.3
+UPDATER_DEST=inc/updater
+EOF
+cat >"${updater_plugin}/inc/updater-config.php" <<'EOF'
+<?php
+// product-owned updater config
+define('UPDATER_PLUGIN_UPDATE_URI', 'https://example.test/updater-plugin');
+EOF
+printf 'stale updater file\n' >"${updater_plugin}/inc/updater/stale.php"
+printf 'old bootstrap\n' >"${updater_plugin}/inc/updater/bootstrap.php"
+git -C "$updater_plugin" add -A
+git -C "$updater_plugin" commit -q -m "pin updater"
+
+assert_ok "wp-sync-updater syncs the pinned updater into the working tree" \
+  "$SYNC_UPDATER" --repo "$updater_plugin" --updater-source "$updater_src"
+assert_file "${updater_plugin}/inc/updater/bootstrap.php" "sync writes bootstrap.php into inc/updater"
+assert_file "${updater_plugin}/inc/updater/class-updater.php" "sync copies the updater payload"
+assert_not_file "${updater_plugin}/inc/updater/stale.php" "sync removes stale files in inc/updater"
+assert_not_file "${updater_plugin}/inc/updater/README.md" "sync copies only the updater/ payload"
+assert_contains "$(cat "${updater_plugin}/inc/updater/bootstrap.php")" "1.2.3" "sync stamps normalized SemVer into bootstrap.php"
+assert_not_contains "$(cat "${updater_plugin}/inc/updater/bootstrap.php")" "0.0.0-wordpress-product-updater" "sync leaves zero updater placeholders in bootstrap.php"
+assert_contains "$(cat "${updater_plugin}/inc/updater-config.php")" "product-owned updater config" "sync leaves inc/updater-config.php untouched"
+assert_contains "$(cat "${updater_plugin}/inc/updater-config.php")" "https://example.test/updater-plugin" "product updater config content is unchanged"
+
+skip_plugin="${WORKDIR}/skip-updater-plugin"
+write_plugin_fixture "$skip_plugin" "skip-updater" "0.0.0-skip-updater" "readme.txt"
+skip_output="$("$SYNC_UPDATER" --repo "$skip_plugin")"
+assert_contains "$skip_output" "UPDATER_VERSION is empty" "wp-sync-updater no-ops when UPDATER_VERSION is omitted"
+assert_not_file "${skip_plugin}/inc/updater/bootstrap.php" "no-op sync does not create inc/updater"
+
+target_root="${WORKDIR}/updater-stage"
+mkdir -p "$target_root"
+assert_ok "wp-sync-updater can write into a custom target root" \
+  "$SYNC_UPDATER" --repo "$updater_plugin" --target-root "$target_root" --updater-source "$updater_src"
+assert_file "${target_root}/inc/updater/bootstrap.php" "custom target root receives the stamped updater"
+assert_not_file "${target_root}/inc/updater-config.php" "custom target root sync does not invent product config files"
+
+# Build injection: dest is gitignored and absent from the working tree.
+inject_plugin="${WORKDIR}/inject-plugin"
+write_plugin_fixture "$inject_plugin" "inject-plugin" "0.0.0-inject-plugin" "readme.txt"
+cat >"${inject_plugin}/.release.env" <<EOF
+SLUG=inject-plugin
+DEV_VERSION_PLACEHOLDER=0.0.0-inject-plugin
+PUBLISH_GITHUB_RELEASE=false
+UPDATER_VERSION=1.2.3
+UPDATER_DEST=inc/updater
+EOF
+cat >>"${inject_plugin}/.distignore" <<'EOF'
+/inc/updater/
+EOF
+mkdir -p "${inject_plugin}/inc"
+cat >"${inject_plugin}/inc/updater-config.php" <<'EOF'
+<?php
+// product-owned updater config
+EOF
+printf '/inc/updater/\n' >"${inject_plugin}/.gitignore"
+git -C "$inject_plugin" add -A
+git -C "$inject_plugin" commit -q -m "pin updater without committing drop-in"
+assert_not_file "${inject_plugin}/inc/updater/bootstrap.php" "inject fixture starts without a working-tree updater"
+
+inject_out="${inject_plugin}/dist"
+assert_ok "build injects the pinned updater even when inc/updater is gitignored" \
+  "$BUILD" --repo "$inject_plugin" --version 2.0.0 --out-dir "$inject_out" --updater-source "$updater_src"
+inject_list="$(unzip -Z1 "${inject_out}/inject-plugin-2.0.0.zip")"
+assert_contains "$inject_list" "inject-plugin/inc/updater/bootstrap.php" "release zip contains injected updater bootstrap.php"
+assert_contains "$inject_list" "inject-plugin/inc/updater/class-updater.php" "release zip contains the updater payload"
+assert_contains "$inject_list" "inject-plugin/inc/updater-config.php" "release zip keeps product-owned updater config"
+inject_extract="${WORKDIR}/inject-extract"
+mkdir -p "$inject_extract"
+unzip -q "${inject_out}/inject-plugin-2.0.0.zip" -d "$inject_extract"
+assert_contains "$(cat "${inject_extract}/inject-plugin/inc/updater/bootstrap.php")" "1.2.3" "injected bootstrap.php is stamped with the updater version"
+assert_not_contains "$(cat "${inject_extract}/inject-plugin/inc/updater/bootstrap.php")" "0.0.0-wordpress-product-updater" "injected bootstrap.php has no updater placeholder"
+assert_contains "$(cat "${inject_extract}/inject-plugin/inject-plugin.php")" "Version: 2.0.0" "product version is still stamped when the updater is injected"
+assert_not_file "${inject_plugin}/inc/updater/bootstrap.php" "build injection does not rewrite the product working tree"
+
+env_inject_out="${WORKDIR}/inject-env-out"
+assert_ok "build forwards WP_UPDATER_SOURCE for updater injection" \
+  env WP_UPDATER_SOURCE="$updater_src" "$BUILD" --repo "$inject_plugin" --version 2.0.1 --out-dir "$env_inject_out"
+env_inject_list="$(unzip -Z1 "${env_inject_out}/inject-plugin-2.0.1.zip")"
+assert_contains "$env_inject_list" "inject-plugin/inc/updater/bootstrap.php" "WP_UPDATER_SOURCE injection writes bootstrap.php into the zip"
+
+skip_out="${skip_plugin}/dist"
+assert_ok "build skips updater injection when UPDATER_VERSION is omitted" \
+  "$BUILD" --repo "$skip_plugin" --version 1.0.0 --out-dir "$skip_out"
+skip_list="$(unzip -Z1 "${skip_out}/skip-updater-1.0.0.zip")"
+assert_not_contains "$skip_list" "inc/updater/bootstrap.php" "zip has no updater drop-in when UPDATER_VERSION is omitted"
+
+bad_dest_plugin="${WORKDIR}/bad-dest-plugin"
+write_plugin_fixture "$bad_dest_plugin" "bad-dest" "0.0.0-bad-dest" "readme.txt"
+cat >"${bad_dest_plugin}/.release.env" <<'EOF'
+SLUG=bad-dest
+DEV_VERSION_PLACEHOLDER=0.0.0-bad-dest
+UPDATER_VERSION=1.2.3
+UPDATER_DEST=../outside
+EOF
+assert_fail "build rejects UPDATER_DEST path traversal" \
+  "$BUILD" --repo "$bad_dest_plugin" --version 1.0.0 --out-dir "${bad_dest_plugin}/dist" --updater-source "$updater_src"
+
 # Help exits 0
 assert_ok "build --help exits 0" "$BUILD" --help
 assert_ok "sync --help exits 0" "$SYNC" --help
+assert_ok "sync-updater --help exits 0" "$SYNC_UPDATER" --help
 
 # ---------------------------------------------------------------------------
 # Workflow contract: callers must be able to start the reusable workflow
