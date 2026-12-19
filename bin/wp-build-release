@@ -1,0 +1,439 @@
+#!/usr/bin/env bash
+# Build a WordPress plugin or theme release from a git repository.
+#
+# Usage:
+#   wp-build-release --version 1.10.0
+#   wp-build-release v1.10.0 --bundle
+#   wp-build-release --repo /path/to/plugin --version 1.2.3 --out-dir dist
+#
+# Reads SLUG, DEV_VERSION_PLACEHOLDER, and optional PUBLISH_GITHUB_RELEASE
+# from .release.env at the repository root. Does not modify the working tree.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=SCRIPTDIR/release-lib.sh
+source "${SCRIPT_DIR}/release-lib.sh"
+
+usage() {
+  cat <<'EOF'
+Usage: wp-build-release [VERSION] [options]
+
+Build a WordPress plugin or theme zip from the current git repository.
+
+Options:
+  --version VERSION    Release version. A leading v is stripped. Must be SemVer.
+  --repo DIR           Product repository root (default: current directory).
+  --out-dir DIR        Artifact directory (default: dist). Relative paths are
+                       resolved against the repository root.
+  --bundle             Also create and verify <slug>-<version>.bundle.
+  -h, --help           Show this help.
+
+VERSION may also be passed as a positional argument or as a tag such as v1.10.0.
+
+Reads .release.env at the repository root:
+  SLUG=example-plugin
+  DEV_VERSION_PLACEHOLDER=0.0.0-example-plugin
+  PUBLISH_GITHUB_RELEASE=false
+
+Writes:
+  <out-dir>/<slug>-<version>.zip
+  <out-dir>/<slug>-<version>.zip.sha256
+  <out-dir>/<slug>-<version>.bundle          (with --bundle)
+  <out-dir>/<slug>-<version>.bundle.sha256   (with --bundle)
+EOF
+}
+
+REPO="."
+VERSION=""
+OUT_DIR="dist"
+MAKE_BUNDLE=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --version)
+      VERSION="${2:-}"
+      if [[ -z "$VERSION" ]]; then
+        release_die "Missing value for --version"
+      fi
+      shift 2
+      ;;
+    --repo)
+      REPO="${2:-}"
+      if [[ -z "$REPO" ]]; then
+        release_die "Missing value for --repo"
+      fi
+      shift 2
+      ;;
+    --out-dir)
+      OUT_DIR="${2:-}"
+      if [[ -z "$OUT_DIR" ]]; then
+        release_die "Missing value for --out-dir"
+      fi
+      shift 2
+      ;;
+    --bundle)
+      MAKE_BUNDLE=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --)
+      shift
+      break
+      ;;
+    -*)
+      release_error "Unknown argument: $1"
+      usage >&2
+      exit 2
+      ;;
+    *)
+      if [[ -n "$VERSION" ]]; then
+        release_error "Unexpected extra argument: $1"
+        usage >&2
+        exit 2
+      fi
+      VERSION="$1"
+      shift
+      ;;
+  esac
+done
+
+if [[ ! -d "$REPO" ]]; then
+  release_die "Repository directory does not exist: ${REPO}"
+fi
+REPO="$(cd "$REPO" && pwd)"
+
+if [[ -z "$VERSION" ]]; then
+  release_error "Missing version. Pass --version, a positional SemVer, or a vX.Y.Z tag."
+  usage >&2
+  exit 2
+fi
+
+VERSION="$(release_normalize_version "$VERSION")"
+release_assert_semver "$VERSION"
+
+release_load_config "$REPO"
+SLUG="$RELEASE_CFG_SLUG"
+DEV_VERSION="$RELEASE_CFG_DEV_VERSION_PLACEHOLDER"
+PUBLISH_GITHUB_RELEASE="$RELEASE_CFG_PUBLISH_GITHUB_RELEASE"
+
+if [[ -z "$DEV_VERSION" ]]; then
+  release_die "DEV_VERSION_PLACEHOLDER is empty."
+fi
+
+case "$VERSION" in
+  *"$DEV_VERSION"*)
+    release_die "Refusing to stamp: the release version contains the dev placeholder (${DEV_VERSION})."
+    ;;
+esac
+
+if [[ "$DEV_VERSION" == "$VERSION" ]]; then
+  release_die "DEV_VERSION_PLACEHOLDER must differ from the release version."
+fi
+
+for cmd in git zip unzip find grep perl rsync; do
+  release_require_cmd "$cmd"
+done
+release_require_sha256
+
+if ! git -C "$REPO" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  release_die "Not a git repository: ${REPO}"
+fi
+
+if [[ "$OUT_DIR" != /* ]]; then
+  OUT_DIR="${REPO}/${OUT_DIR}"
+fi
+mkdir -p "$OUT_DIR"
+OUT_DIR="$(cd "$OUT_DIR" && pwd)"
+
+archive_base="${SLUG}-${VERSION}"
+archive="${OUT_DIR}/${archive_base}.zip"
+checksum="${archive}.sha256"
+bundle="${OUT_DIR}/${archive_base}.bundle"
+bundle_checksum="${bundle}.sha256"
+
+rm -f "$archive" "$checksum"
+if [[ "$MAKE_BUNDLE" -eq 1 ]]; then
+  rm -f "$bundle" "$bundle_checksum"
+fi
+
+stage_root="$(mktemp -d)"
+cleanup() {
+  if [[ -n "${stage_root:-}" && -d "$stage_root" ]]; then
+    rm -rf "$stage_root"
+  fi
+}
+trap cleanup EXIT
+
+stage="${stage_root}/${SLUG}"
+mkdir -p "$stage"
+
+release_log "Staging ${SLUG} ${VERSION} from ${REPO}"
+
+# Export a clean copy of the working tree. .git is never packaged.
+# .distignore uses rsync exclude syntax when present.
+rsync_args=(-a --exclude='.git/' --exclude='.git' --exclude='.release.env' --exclude='.wp-release-tools/' --exclude='.wp-release-tools')
+if [[ -f "${REPO}/.distignore" ]]; then
+  rsync_args+=(--exclude-from="${REPO}/.distignore")
+else
+  release_warn "No .distignore found; excluding only .git, .release.env, and release-tools checkout paths."
+fi
+# Keep the artifact directory out of the package when it lives inside the repo.
+out_rel=""
+case "$OUT_DIR" in
+  "${REPO}"/*)
+    out_rel="${OUT_DIR#"${REPO}"/}"
+    rsync_args+=(--exclude="/${out_rel}/" --exclude="/${out_rel}")
+    ;;
+esac
+
+rsync "${rsync_args[@]}" "${REPO}/" "${stage}/"
+
+if [[ -n "$(find "$stage" -name .git -print -quit)" ]]; then
+  release_die "Refusing to package: a .git directory was staged."
+fi
+
+if [[ -e "${stage}/.release.env" ]]; then
+  release_die "Refusing to package: .release.env was staged. Add /.release.env to .distignore."
+fi
+
+if [[ -z "$(find "$stage" -type f -print -quit)" ]]; then
+  release_die "Staging directory is empty. Check .distignore."
+fi
+
+# Replace the placeholder in every text file so leftover copies cannot ship.
+stamp_output="$(
+  STAMP_ROOT="$stage" \
+  STAMP_OLD="$DEV_VERSION" \
+  STAMP_NEW="$VERSION" \
+  perl <<'PERL'
+use strict;
+use warnings;
+
+my $root = $ENV{STAMP_ROOT};
+my $old  = $ENV{STAMP_OLD};
+my $new  = $ENV{STAMP_NEW};
+die "Missing stamp inputs\n" unless defined $root && defined $old && defined $new && length $old;
+
+sub is_text {
+  my ($path) = @_;
+  open my $fh, '<:raw', $path or die "read $path: $!";
+  my $buf = '';
+  my $n = read($fh, $buf, 8192);
+  close $fh;
+  return 1 unless defined $n && $n > 0;
+  return $buf !~ /\0/;
+}
+
+my $total = 0;
+my @dirs = ($root);
+while (@dirs) {
+  my $dir = pop @dirs;
+  opendir my $dh, $dir or die "opendir $dir: $!";
+  while (my $name = readdir $dh) {
+    next if $name eq '.' || $name eq '..';
+    my $path = "$dir/$name";
+    next if -l $path;
+    if (-d $path) {
+      push @dirs, $path;
+      next;
+    }
+    next unless -f $path;
+    next unless is_text($path);
+
+    open my $in, '<:raw', $path or die "read $path: $!";
+    local $/;
+    my $data = <$in>;
+    close $in;
+    next unless defined $data;
+
+    my $count = 0;
+    my $out = '';
+    my $start = 0;
+    while (1) {
+      my $at = index($data, $old, $start);
+      last if $at < 0;
+      $out .= substr($data, $start, $at - $start);
+      $out .= $new;
+      $start = $at + length($old);
+      $count++;
+    }
+    next if $count == 0;
+    $out .= substr($data, $start);
+
+    open my $fh, '>:raw', $path or die "write $path: $!";
+    print {$fh} $out;
+    close $fh or die "close $path: $!";
+    $total += $count;
+    print "$count\t$path\n";
+  }
+  closedir $dh;
+}
+print "TOTAL\t$total\n";
+PERL
+)"
+
+tab="$(printf '\t')"
+while IFS="$tab" read -r count path; do
+  if [[ "$count" != "TOTAL" && -n "${count:-}" ]]; then
+    release_log "Stamped ${count} in ${path#"$stage"/}"
+  fi
+done <<EOF
+${stamp_output}
+EOF
+
+total="$(printf '%s\n' "$stamp_output" | awk -F '\t' '$1 == "TOTAL" { print $2 }')"
+if [[ -z "${total:-}" || "$total" -lt 1 ]]; then
+  release_die "No dev version placeholder (${DEV_VERSION}) was found under the staged tree."
+fi
+
+leftover=0
+while IFS= read -r -d '' file; do
+  if grep -a -F -q -e "$DEV_VERSION" "$file"; then
+    release_error "Dev placeholder still present after stamping: ${file#"$stage"/}"
+    leftover=1
+  fi
+done < <(find "$stage" -type f -print0)
+
+if [[ "$leftover" -ne 0 ]]; then
+  release_die "Packaged output still contains ${DEV_VERSION}."
+fi
+
+# Case-insensitive readme.txt / README.txt, style.css, and plugin main files
+# should contain the stamped version when they originally held the placeholder.
+version_found=0
+while IFS= read -r -d '' file; do
+  if grep -a -F -q -e "$VERSION" "$file"; then
+    version_found=1
+    break
+  fi
+done < <(find "$stage" -type f -print0)
+
+if [[ "$version_found" -ne 1 ]]; then
+  release_die "Stamped version ${VERSION} was not found in the staged tree."
+fi
+
+if [[ -f "${stage}/style.css" ]] && grep -a -F -q -e "$DEV_VERSION" "${REPO}/style.css"; then
+  if ! grep -a -F -q -e "Version: ${VERSION}" "${stage}/style.css"; then
+    release_die "style.css Version header was not stamped with ${VERSION}."
+  fi
+fi
+
+# Confirm the working tree was not rewritten.
+if grep -a -F -q -e "$DEV_VERSION" "${REPO}/.release.env"; then
+  :
+fi
+placeholder_still_in_source=0
+while IFS= read -r -d '' file; do
+  if grep -a -F -q -e "$DEV_VERSION" "$file"; then
+    placeholder_still_in_source=1
+    break
+  fi
+done < <(find "$REPO" \( -name .git -o -name dist -o -name build -o -name .wp-release-tools \) -prune -o -type f -print0)
+if [[ "$placeholder_still_in_source" -ne 1 ]]; then
+  release_warn "The working tree no longer contains ${DEV_VERSION}. The build stamps a staging copy only."
+fi
+
+(
+  cd "$stage_root"
+  zip -r -X -q "$archive" "$SLUG"
+)
+
+if ! unzip -t "$archive" >/dev/null; then
+  release_die "Zip integrity check failed: ${archive}"
+fi
+
+zip_list="$(mktemp)"
+unzip -Z1 "$archive" >"$zip_list"
+if [[ ! -s "$zip_list" ]]; then
+  rm -f "$zip_list"
+  release_die "Archive is empty: ${archive}"
+fi
+
+file_entries=0
+archive_error=0
+while IFS= read -r entry; do
+  case "$entry" in
+    "${SLUG}"|"${SLUG}/"|"${SLUG}/"*) ;;
+    *)
+      release_error "Archive entry is outside ${SLUG}/: ${entry}"
+      archive_error=1
+      ;;
+  esac
+  case "$entry" in
+    *\\*)
+      release_error "Archive entry contains a backslash: ${entry}"
+      archive_error=1
+      ;;
+  esac
+  case "$entry" in
+    *".release.env"|*".release.env/")
+      release_error "Archive contains .release.env: ${entry}"
+      archive_error=1
+      ;;
+  esac
+  case "$entry" in
+    */) ;;
+    *) file_entries=$((file_entries + 1)) ;;
+  esac
+done <"$zip_list"
+rm -f "$zip_list"
+
+if [[ "$archive_error" -ne 0 ]]; then
+  exit 1
+fi
+
+if [[ "$file_entries" -lt 1 ]]; then
+  release_die "Archive contains no files: ${archive}"
+fi
+
+# Re-check placeholder absence inside the zip.
+extract_dir="$(mktemp -d)"
+unzip -q "$archive" -d "$extract_dir"
+zip_leftover=0
+while IFS= read -r -d '' file; do
+  if grep -a -F -q -e "$DEV_VERSION" "$file"; then
+    release_error "Dev placeholder still present in zip: ${file#"$extract_dir"/}"
+    zip_leftover=1
+  fi
+done < <(find "$extract_dir" -type f -print0)
+rm -rf "$extract_dir"
+if [[ "$zip_leftover" -ne 0 ]]; then
+  release_die "Packaged zip still contains ${DEV_VERSION}."
+fi
+
+release_sha256_write "$archive" "$checksum"
+release_sha256_check "$checksum"
+
+bundle_path=""
+if [[ "$MAKE_BUNDLE" -eq 1 ]]; then
+  release_log "Creating full git bundle ${bundle}"
+  git -C "$REPO" bundle create "$bundle" --all
+  verify="$(git -C "$REPO" bundle verify "$bundle" 2>&1)"
+  printf '%s\n' "$verify"
+  if ! grep -q "complete history" <<<"$verify"; then
+    release_die "git bundle verify did not report a complete history for ${bundle}"
+  fi
+  release_sha256_write "$bundle" "$bundle_checksum"
+  release_sha256_check "$bundle_checksum"
+  bundle_path="$bundle"
+fi
+
+release_log "Replaced ${DEV_VERSION} -> ${VERSION} in ${total} place(s)."
+release_log "Archive: ${archive}"
+release_log "Checksum: ${checksum}"
+if [[ -n "$bundle_path" ]]; then
+  release_log "Bundle: ${bundle_path}"
+  release_log "Bundle checksum: ${bundle_checksum}"
+fi
+
+release_github_output "slug" "$SLUG"
+release_github_output "version" "$VERSION"
+release_github_output "zip_path" "$archive"
+release_github_output "sha256_path" "$checksum"
+release_github_output "bundle_path" "$bundle_path"
+release_github_output "publish_github_release" "$PUBLISH_GITHUB_RELEASE"
+release_github_output "artifact" "${SLUG}-${VERSION}"

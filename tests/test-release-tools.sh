@@ -1,0 +1,507 @@
+#!/usr/bin/env bash
+# Automated tests for wp-release-tools.
+
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+LIB="${ROOT}/bin/release-lib.sh"
+BUILD="${ROOT}/bin/wp-build-release"
+SYNC="${ROOT}/bin/wp-sync-release-to-backup"
+
+# shellcheck source=SCRIPTDIR/../bin/release-lib.sh
+source "$LIB"
+
+PASS=0
+FAIL=0
+WORKDIR="$(mktemp -d)"
+cleanup() {
+  rm -rf "$WORKDIR"
+}
+trap cleanup EXIT
+
+assert_eq() {
+  local got="$1"
+  local expected="$2"
+  local msg="$3"
+  if [[ "$got" == "$expected" ]]; then
+    PASS=$((PASS + 1))
+    printf 'ok  %s\n' "$msg"
+  else
+    FAIL=$((FAIL + 1))
+    printf 'not ok  %s\n' "$msg"
+    printf '    expected: %s\n' "$expected"
+    printf '    got:      %s\n' "$got"
+  fi
+}
+
+assert_ok() {
+  local msg="$1"
+  shift
+  if "$@"; then
+    PASS=$((PASS + 1))
+    printf 'ok  %s\n' "$msg"
+  else
+    FAIL=$((FAIL + 1))
+    printf 'not ok  %s\n' "$msg"
+  fi
+}
+
+assert_fail() {
+  local msg="$1"
+  shift
+  if "$@"; then
+    FAIL=$((FAIL + 1))
+    printf 'not ok  %s (expected failure)\n' "$msg"
+  else
+    PASS=$((PASS + 1))
+    printf 'ok  %s\n' "$msg"
+  fi
+}
+
+assert_file() {
+  local path="$1"
+  local msg="$2"
+  if [[ -f "$path" ]]; then
+    PASS=$((PASS + 1))
+    printf 'ok  %s\n' "$msg"
+  else
+    FAIL=$((FAIL + 1))
+    printf 'not ok  %s (missing %s)\n' "$msg" "$path"
+  fi
+}
+
+assert_not_file() {
+  local path="$1"
+  local msg="$2"
+  if [[ -e "$path" ]]; then
+    FAIL=$((FAIL + 1))
+    printf 'not ok  %s (found %s)\n' "$msg" "$path"
+  else
+    PASS=$((PASS + 1))
+    printf 'ok  %s\n' "$msg"
+  fi
+}
+
+assert_contains() {
+  local haystack="$1"
+  local needle="$2"
+  local msg="$3"
+  if [[ "$haystack" == *"$needle"* ]]; then
+    PASS=$((PASS + 1))
+    printf 'ok  %s\n' "$msg"
+  else
+    FAIL=$((FAIL + 1))
+    printf 'not ok  %s\n' "$msg"
+    printf '    missing: %s\n' "$needle"
+  fi
+}
+
+assert_not_contains() {
+  local haystack="$1"
+  local needle="$2"
+  local msg="$3"
+  if [[ "$haystack" == *"$needle"* ]]; then
+    FAIL=$((FAIL + 1))
+    printf 'not ok  %s\n' "$msg"
+    printf '    found: %s\n' "$needle"
+  else
+    PASS=$((PASS + 1))
+    printf 'ok  %s\n' "$msg"
+  fi
+}
+
+git_init_repo() {
+  local dir="$1"
+  mkdir -p "$dir"
+  git -C "$dir" init -q
+  git -C "$dir" config user.email "release-tools@example.test"
+  git -C "$dir" config user.name "Release Tools"
+  git -C "$dir" config commit.gpgsign false
+}
+
+write_plugin_fixture() {
+  local dir="$1"
+  local slug="$2"
+  local placeholder="$3"
+  local readme_name="$4"
+  git_init_repo "$dir"
+  cat >"${dir}/.release.env" <<EOF
+# plugin release config
+SLUG=${slug}
+DEV_VERSION_PLACEHOLDER=${placeholder}
+PUBLISH_GITHUB_RELEASE=false
+EOF
+  cat >"${dir}/.distignore" <<'EOF'
+/.git/
+/.github/
+/.distignore
+/.release.env
+/bin/
+/dist/
+/secret-notes.txt
+*.log
+EOF
+  cat >"${dir}/${slug}.php" <<EOF
+<?php
+/**
+ * Plugin Name: ${slug}
+ * Version: ${placeholder}
+ */
+define('EXAMPLE_VERSION', '${placeholder}');
+EOF
+  mkdir -p "${dir}/includes"
+  cat >"${dir}/includes/class-main.php" <<EOF
+<?php
+\$version = '${placeholder}';
+EOF
+  cat >"${dir}/${readme_name}" <<EOF
+=== ${slug} ===
+Stable tag: ${placeholder}
+EOF
+  printf 'debug log\n' >"${dir}/debug.log"
+  printf 'do not ship\n' >"${dir}/secret-notes.txt"
+  printf 'keep me\n' >"${dir}/LICENSE.txt"
+  git -C "$dir" add -A
+  git -C "$dir" commit -q -m "plugin fixture"
+}
+
+write_theme_fixture() {
+  local dir="$1"
+  git_init_repo "$dir"
+  cat >"${dir}/.release.env" <<'EOF'
+SLUG="infinitum"
+DEV_VERSION_PLACEHOLDER='0.0.0-infinitum'
+# paid theme stays artifacts-only
+PUBLISH_GITHUB_RELEASE=false
+EOF
+  cat >"${dir}/.distignore" <<'EOF'
+/.git/
+/.github/
+/.distignore
+/.release.env
+/bin/
+/dist/
+/node_modules/
+package*.json
+/readme.md
+EOF
+  cat >"${dir}/style.css" <<'EOF'
+/*
+Theme Name: Infinitum
+Version: 0.0.0-infinitum
+*/
+EOF
+  cat >"${dir}/functions.php" <<'EOF'
+<?php
+define('INFINITUM_VERSION', '0.0.0-infinitum');
+EOF
+  cat >"${dir}/readme.txt" <<'EOF'
+=== Infinitum ===
+Stable tag: 1.10.0
+EOF
+  cat >"${dir}/README.txt" <<'EOF'
+=== Infinitum alt ===
+Version: 0.0.0-infinitum
+EOF
+  cat >"${dir}/package.json" <<'EOF'
+{
+  "name": "infinitum",
+  "version": "0.0.0-infinitum"
+}
+EOF
+  cat >"${dir}/composer.json" <<'EOF'
+{
+  "name": "laubsterboy/infinitum",
+  "version": "0.0.0-infinitum"
+}
+EOF
+  mkdir -p "${dir}/assets"
+  printf 'body{}\n' >"${dir}/assets/theme.css"
+  git -C "$dir" add -A
+  git -C "$dir" commit -q -m "theme fixture"
+}
+
+# ---------------------------------------------------------------------------
+# Library: semver, slug, sha256
+# ---------------------------------------------------------------------------
+
+assert_ok "semver accepts 1.10.0" release_assert_semver "1.10.0"
+assert_ok "semver accepts pre-release" release_assert_semver "1.0.0-rc.1"
+assert_fail "semver rejects leading zero" release_assert_semver "01.0.0"
+assert_fail "semver rejects missing patch" release_assert_semver "1.0"
+assert_eq "$(release_normalize_version "v1.2.3")" "1.2.3" "normalize strips leading v"
+assert_eq "$(release_normalize_version "V2.0.0")" "2.0.0" "normalize strips leading V"
+
+assert_ok "slug accepts wp-rest-sync" release_assert_slug "wp-rest-sync"
+assert_fail "slug rejects uppercase" release_assert_slug "WP-Rest-Sync"
+assert_fail "slug rejects spaces" release_assert_slug "not a slug"
+# shellcheck disable=SC2016
+assert_fail "slug rejects command substitution" release_assert_slug '$(touch /tmp/nope)'
+
+sha_sample="${WORKDIR}/sha-sample.txt"
+printf 'checksum me\n' >"$sha_sample"
+sha_file="${WORKDIR}/sha-sample.txt.sha256"
+release_sha256_write "$sha_sample" "$sha_file"
+assert_ok "sha256 write/check round trip" release_sha256_check "$sha_file"
+digest="$(release_sha256_compute "$sha_sample")"
+assert_eq "${#digest}" "64" "sha256 compute returns 64 hex chars"
+
+# Force the macOS shasum path by hiding sha256sum.
+shasum_dir="${WORKDIR}/shasum-only"
+mkdir -p "$shasum_dir"
+if command -v shasum >/dev/null 2>&1; then
+  ln -s "$(command -v shasum)" "${shasum_dir}/shasum"
+  ln -s "$(command -v awk)" "${shasum_dir}/awk"
+  ln -s "$(command -v basename)" "${shasum_dir}/basename"
+  ln -s "$(command -v dirname)" "${shasum_dir}/dirname"
+  # Keep a usable PATH for the helper's cd/pwd needs via bash builtins only.
+  shasum_digest="$(PATH="$shasum_dir" release_sha256_compute "$sha_sample")"
+  assert_eq "$shasum_digest" "$digest" "sha256 compute works with shasum when sha256sum is absent"
+fi
+
+# ---------------------------------------------------------------------------
+# Safe .release.env parser
+# ---------------------------------------------------------------------------
+
+env_ok="${WORKDIR}/ok.env"
+cat >"$env_ok" <<'EOF'
+# comment
+
+SLUG=wp-rest-sync
+DEV_VERSION_PLACEHOLDER="0.0.0-wp-rest-sync"
+PUBLISH_GITHUB_RELEASE='false'
+EOF
+assert_ok "parser accepts comments, blanks, and quoted values" release_parse_env_file "$env_ok"
+assert_eq "$RELEASE_CFG_SLUG" "wp-rest-sync" "parser reads SLUG"
+assert_eq "$RELEASE_CFG_DEV_VERSION_PLACEHOLDER" "0.0.0-wp-rest-sync" "parser strips matching double quotes"
+assert_eq "$RELEASE_CFG_PUBLISH_GITHUB_RELEASE" "false" "parser strips matching single quotes"
+
+env_default="${WORKDIR}/default.env"
+cat >"$env_default" <<'EOF'
+SLUG=wp-content-aware
+DEV_VERSION_PLACEHOLDER=0.0.0-wp-content-aware
+EOF
+assert_ok "parser defaults PUBLISH_GITHUB_RELEASE to false" release_parse_env_file "$env_default"
+assert_eq "$RELEASE_CFG_PUBLISH_GITHUB_RELEASE" "false" "optional publish flag defaults to false"
+
+env_bad_key="${WORKDIR}/bad-key.env"
+cat >"$env_bad_key" <<'EOF'
+SLUG=ok-slug
+DEV_VERSION_PLACEHOLDER=0.0.0-ok
+BAD-KEY=1
+EOF
+assert_fail "parser rejects invalid keys" release_parse_env_file "$env_bad_key"
+
+env_missing="${WORKDIR}/missing.env"
+cat >"$env_missing" <<'EOF'
+SLUG=only-slug
+EOF
+assert_fail "parser rejects missing DEV_VERSION_PLACEHOLDER" release_parse_env_file "$env_missing"
+
+env_inject="${WORKDIR}/inject.env"
+marker="${WORKDIR}/injection-ran"
+rm -f "$marker"
+cat >"$env_inject" <<EOF
+SLUG=\$(touch ${marker})
+DEV_VERSION_PLACEHOLDER=0.0.0-inject
+PUBLISH_GITHUB_RELEASE=false
+EOF
+assert_fail "parser/slug validation rejects command substitution" release_parse_env_file "$env_inject"
+assert_not_file "$marker" "command substitution in SLUG is not executed"
+
+env_backtick="${WORKDIR}/backtick.env"
+cat >"$env_backtick" <<EOF
+SLUG=\`touch ${marker}\`
+DEV_VERSION_PLACEHOLDER=0.0.0-inject
+EOF
+assert_fail "parser/slug validation rejects backticks" release_parse_env_file "$env_backtick"
+assert_not_file "$marker" "backticks in SLUG are not executed"
+
+env_semi="${WORKDIR}/semi.env"
+cat >"$env_semi" <<EOF
+SLUG=ok-slug; touch ${marker}
+DEV_VERSION_PLACEHOLDER=0.0.0-inject
+EOF
+assert_fail "parser/slug validation rejects shell metacharacters in SLUG" release_parse_env_file "$env_semi"
+assert_not_file "$marker" "semicolon payload in SLUG is not executed"
+
+env_unmatched="${WORKDIR}/unmatched.env"
+cat >"$env_unmatched" <<'EOF'
+SLUG="unterminated
+DEV_VERSION_PLACEHOLDER=0.0.0-x
+EOF
+assert_fail "parser rejects unmatched quotes" release_parse_env_file "$env_unmatched"
+
+# Confirm the library never uses source/eval on the env file.
+if grep -E '^[[:space:]]*(source|eval)[[:space:]]' "$LIB" >/dev/null; then
+  FAIL=$((FAIL + 1))
+  printf 'not ok  release-lib.sh must not source or eval config\n'
+else
+  PASS=$((PASS + 1))
+  printf 'ok  release-lib.sh does not source or eval config\n'
+fi
+
+# ---------------------------------------------------------------------------
+# Plugin build: README.txt, distignore, no package.json
+# ---------------------------------------------------------------------------
+
+plugin_dir="${WORKDIR}/wp-rest-sync"
+write_plugin_fixture "$plugin_dir" "wp-rest-sync" "0.0.0-wp-rest-sync" "README.txt"
+plugin_out="${plugin_dir}/dist"
+
+assert_ok "plugin build succeeds without package.json or composer.json" \
+  "$BUILD" --repo "$plugin_dir" --version 1.2.3 --out-dir "$plugin_out"
+
+assert_file "${plugin_out}/wp-rest-sync-1.2.3.zip" "plugin zip is written"
+assert_file "${plugin_out}/wp-rest-sync-1.2.3.zip.sha256" "plugin zip checksum is written"
+assert_ok "plugin zip checksum verifies" release_sha256_check "${plugin_out}/wp-rest-sync-1.2.3.zip.sha256"
+assert_ok "plugin zip passes unzip -t" unzip -t "${plugin_out}/wp-rest-sync-1.2.3.zip"
+
+plugin_list="$(unzip -Z1 "${plugin_out}/wp-rest-sync-1.2.3.zip")"
+assert_contains "$plugin_list" "wp-rest-sync/wp-rest-sync.php" "plugin zip has a single top-level slug directory"
+assert_contains "$plugin_list" "wp-rest-sync/README.txt" "plugin zip keeps case-insensitive README.txt"
+assert_not_contains "$plugin_list" ".release.env" "plugin zip excludes .release.env"
+assert_not_contains "$plugin_list" "secret-notes.txt" "plugin zip honors .distignore"
+assert_not_contains "$plugin_list" "debug.log" "plugin zip excludes *.log"
+assert_not_contains "$plugin_list" ".git/" "plugin zip excludes .git"
+
+plugin_extract="${WORKDIR}/plugin-extract"
+mkdir -p "$plugin_extract"
+unzip -q "${plugin_out}/wp-rest-sync-1.2.3.zip" -d "$plugin_extract"
+plugin_php="$(cat "${plugin_extract}/wp-rest-sync/wp-rest-sync.php")"
+plugin_readme="$(cat "${plugin_extract}/wp-rest-sync/README.txt")"
+assert_contains "$plugin_php" "Version: 1.2.3" "plugin PHP header is stamped"
+assert_contains "$plugin_readme" "Stable tag: 1.2.3" "README.txt placeholder is stamped"
+assert_not_contains "$plugin_php" "0.0.0-wp-rest-sync" "plugin zip PHP has no leftover placeholder"
+assert_contains "$(cat "${plugin_dir}/wp-rest-sync.php")" "0.0.0-wp-rest-sync" "plugin working tree is not rewritten"
+
+# Positional v-prefixed version
+assert_ok "plugin build accepts positional vX.Y.Z" \
+  "$BUILD" --repo "$plugin_dir" --out-dir "$plugin_out" v1.2.4
+assert_file "${plugin_out}/wp-rest-sync-1.2.4.zip" "positional tag version writes the zip"
+
+# ---------------------------------------------------------------------------
+# Theme build: style.css, readme.txt, README.txt, package.json, composer.json
+# ---------------------------------------------------------------------------
+
+theme_dir="${WORKDIR}/infinitum"
+write_theme_fixture "$theme_dir"
+theme_out="${WORKDIR}/theme-out"
+
+assert_ok "theme build succeeds" \
+  "$BUILD" --repo "$theme_dir" --version 1.10.0 --out-dir "$theme_out" --bundle
+
+assert_file "${theme_out}/infinitum-1.10.0.zip" "theme zip is written"
+assert_file "${theme_out}/infinitum-1.10.0.bundle" "theme bundle is written"
+assert_file "${theme_out}/infinitum-1.10.0.bundle.sha256" "theme bundle checksum is written"
+assert_ok "theme bundle verifies" git -C "$theme_dir" bundle verify "${theme_out}/infinitum-1.10.0.bundle"
+assert_ok "theme bundle checksum verifies" release_sha256_check "${theme_out}/infinitum-1.10.0.bundle.sha256"
+
+theme_extract="${WORKDIR}/theme-extract"
+mkdir -p "$theme_extract"
+unzip -q "${theme_out}/infinitum-1.10.0.zip" -d "$theme_extract"
+assert_contains "$(cat "${theme_extract}/infinitum/style.css")" "Version: 1.10.0" "style.css Version header is stamped"
+assert_contains "$(cat "${theme_extract}/infinitum/functions.php")" "1.10.0" "theme PHP is stamped"
+assert_contains "$(cat "${theme_extract}/infinitum/README.txt")" "Version: 1.10.0" "theme README.txt is stamped"
+# package.json and composer.json are distignored in the theme fixture, matching product repos.
+theme_list="$(unzip -Z1 "${theme_out}/infinitum-1.10.0.zip")"
+assert_not_contains "$theme_list" "package.json" "theme zip excludes package.json via distignore"
+assert_contains "$(cat "${theme_dir}/style.css")" "0.0.0-infinitum" "theme working tree style.css is unchanged"
+
+# Stamp package.json / composer.json when they are packaged.
+meta_dir="${WORKDIR}/meta-plugin"
+write_plugin_fixture "$meta_dir" "meta-plugin" "0.0.0-meta-plugin" "readme.txt"
+cat >"${meta_dir}/.distignore" <<'EOF'
+/.git/
+/.release.env
+/dist/
+EOF
+cat >"${meta_dir}/package.json" <<'EOF'
+{ "name": "meta-plugin", "version": "0.0.0-meta-plugin" }
+EOF
+cat >"${meta_dir}/composer.json" <<'EOF'
+{ "name": "laubsterboy/meta-plugin", "version": "0.0.0-meta-plugin" }
+EOF
+git -C "$meta_dir" add -A
+git -C "$meta_dir" commit -q -m "add package metadata"
+assert_ok "build stamps package.json and composer.json when present" \
+  "$BUILD" --repo "$meta_dir" --version 3.0.0 --out-dir "${meta_dir}/dist"
+meta_extract="${WORKDIR}/meta-extract"
+mkdir -p "$meta_extract"
+unzip -q "${meta_dir}/dist/meta-plugin-3.0.0.zip" -d "$meta_extract"
+assert_contains "$(cat "${meta_extract}/meta-plugin/package.json")" '"version": "3.0.0"' "package.json placeholder is stamped"
+assert_contains "$(cat "${meta_extract}/meta-plugin/composer.json")" '"version": "3.0.0"' "composer.json placeholder is stamped"
+assert_contains "$(cat "${meta_extract}/meta-plugin/readme.txt")" "Stable tag: 3.0.0" "lowercase readme.txt is stamped"
+
+# ---------------------------------------------------------------------------
+# Backup sync
+# ---------------------------------------------------------------------------
+
+backup_root="${WORKDIR}/proton-drive"
+mkdir -p "$backup_root"
+assert_ok "sync copies verified plugin artifacts" \
+  env PRODUCT_BACKUP_DIR="$backup_root" "$SYNC" --repo "$plugin_dir" --version 1.2.3 --from-dir "$plugin_out"
+
+backup_plugin="${backup_root}/wp-rest-sync/backups/releases/1.2.3"
+assert_file "${backup_plugin}/wp-rest-sync-1.2.3.zip" "sync writes zip under slug/backups/releases/version"
+assert_file "${backup_plugin}/wp-rest-sync-1.2.3.zip.sha256" "sync writes zip checksum"
+assert_ok "copied plugin checksum verifies" release_sha256_check "${backup_plugin}/wp-rest-sync-1.2.3.zip.sha256"
+
+assert_ok "sync copies bundle artifacts when present" \
+  "$SYNC" --repo "$theme_dir" --version 1.10.0 --from-dir "$theme_out" --backup-dir "$backup_root"
+backup_theme="${backup_root}/infinitum/backups/releases/1.10.0"
+assert_file "${backup_theme}/infinitum-1.10.0.zip" "sync writes theme zip"
+assert_file "${backup_theme}/infinitum-1.10.0.bundle" "sync writes theme bundle"
+assert_file "${backup_theme}/infinitum-1.10.0.bundle.sha256" "sync writes theme bundle checksum"
+assert_ok "copied theme bundle checksum verifies" release_sha256_check "${backup_theme}/infinitum-1.10.0.bundle.sha256"
+
+# Tamper with a checksum and confirm sync refuses to copy.
+tamper_dir="${WORKDIR}/tamper"
+mkdir -p "$tamper_dir"
+cp "${plugin_out}/wp-rest-sync-1.2.3.zip" "$tamper_dir/"
+printf 'deadbeef  wp-rest-sync-1.2.3.zip\n' >"${tamper_dir}/wp-rest-sync-1.2.3.zip.sha256"
+assert_fail "sync rejects a bad checksum before copy" \
+  "$SYNC" --repo "$plugin_dir" --version 1.2.3 --from-dir "$tamper_dir" --backup-dir "$backup_root"
+
+# ---------------------------------------------------------------------------
+# Error paths
+# ---------------------------------------------------------------------------
+
+assert_fail "build rejects a missing version" "$BUILD" --repo "$plugin_dir"
+assert_fail "build rejects an invalid version" "$BUILD" --repo "$plugin_dir" --version not-a-version
+assert_fail "build rejects a missing repository" "$BUILD" --repo "${WORKDIR}/does-not-exist" --version 1.0.0
+
+no_env="${WORKDIR}/no-env"
+git_init_repo "$no_env"
+printf '<?php\n' >"${no_env}/plugin.php"
+git -C "$no_env" add -A
+git -C "$no_env" commit -q -m "no env"
+assert_fail "build rejects a repository without .release.env" \
+  "$BUILD" --repo "$no_env" --version 1.0.0
+
+no_placeholder="${WORKDIR}/no-placeholder"
+write_plugin_fixture "$no_placeholder" "plain-plugin" "0.0.0-plain-plugin" "readme.txt"
+# Remove the placeholder from packaged files after the fixture commit.
+printf '<?php\nVersion: 9.9.9\n' >"${no_placeholder}/plain-plugin.php"
+printf '<?php\n' >"${no_placeholder}/includes/class-main.php"
+printf '=== plain ===\n' >"${no_placeholder}/readme.txt"
+git -C "$no_placeholder" add -A
+git -C "$no_placeholder" commit -q -m "drop placeholder"
+assert_fail "build fails when the placeholder is absent" \
+  "$BUILD" --repo "$no_placeholder" --version 1.0.0 --out-dir "${no_placeholder}/dist"
+
+assert_fail "sync requires a backup directory" \
+  env -u PRODUCT_BACKUP_DIR "$SYNC" --repo "$plugin_dir" --version 1.2.3 --from-dir "$plugin_out"
+assert_fail "sync rejects a missing backup root" \
+  "$SYNC" --repo "$plugin_dir" --version 1.2.3 --from-dir "$plugin_out" --backup-dir "${WORKDIR}/missing-drive"
+assert_fail "sync rejects a missing artifact directory" \
+  "$SYNC" --repo "$plugin_dir" --version 1.2.3 --from-dir "${WORKDIR}/no-artifacts" --backup-dir "$backup_root"
+
+# Help exits 0
+assert_ok "build --help exits 0" "$BUILD" --help
+assert_ok "sync --help exits 0" "$SYNC" --help
+
+printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
+if [[ "$FAIL" -ne 0 ]]; then
+  exit 1
+fi

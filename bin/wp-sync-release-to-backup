@@ -1,0 +1,221 @@
+#!/usr/bin/env bash
+# Copy verified release artifacts into a local backup directory.
+#
+# Point PRODUCT_BACKUP_DIR at a mounted Proton Drive folder (or any local
+# directory). This script never reads credentials and never calls network APIs.
+#
+# Usage:
+#   PRODUCT_BACKUP_DIR="$HOME/ProtonDrive/products" \
+#     wp-sync-release-to-backup --version 1.10.0
+#
+#   wp-sync-release-to-backup --version 1.10.0 --backup-dir /path/to/drive
+#
+# Copies into:
+#   $PRODUCT_BACKUP_DIR/<slug>/backups/releases/<version>/
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=SCRIPTDIR/release-lib.sh
+source "${SCRIPT_DIR}/release-lib.sh"
+
+usage() {
+  cat <<'EOF'
+Usage: wp-sync-release-to-backup --version VERSION [options]
+
+Copy verified release artifacts into a local backup folder.
+
+Options:
+  --version VERSION    Release version. A leading v is stripped.
+  --repo DIR           Product repository root (default: current directory).
+  --from-dir DIR       Directory that already contains the release artifacts
+                       (default: <repo>/dist).
+  --backup-dir DIR     Backup root. Overrides PRODUCT_BACKUP_DIR.
+  --slug SLUG          WordPress slug. Default: SLUG from .release.env.
+  -h, --help           Show this help.
+
+The backup root must already exist. This command creates only
+<slug>/backups/releases/<version>/ inside it.
+
+Required artifacts:
+  <slug>-<version>.zip
+  <slug>-<version>.zip.sha256
+
+Optional artifacts, copied when present:
+  <slug>-<version>.bundle
+  <slug>-<version>.bundle.sha256
+EOF
+}
+
+REPO="."
+VERSION=""
+FROM_DIR=""
+BACKUP_ROOT="${PRODUCT_BACKUP_DIR:-}"
+SLUG=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --version)
+      VERSION="${2:-}"
+      if [[ -z "$VERSION" ]]; then
+        release_die "Missing value for --version"
+      fi
+      shift 2
+      ;;
+    --repo)
+      REPO="${2:-}"
+      if [[ -z "$REPO" ]]; then
+        release_die "Missing value for --repo"
+      fi
+      shift 2
+      ;;
+    --from-dir)
+      FROM_DIR="${2:-}"
+      if [[ -z "$FROM_DIR" ]]; then
+        release_die "Missing value for --from-dir"
+      fi
+      shift 2
+      ;;
+    --backup-dir)
+      BACKUP_ROOT="${2:-}"
+      if [[ -z "$BACKUP_ROOT" ]]; then
+        release_die "Missing value for --backup-dir"
+      fi
+      shift 2
+      ;;
+    --slug)
+      SLUG="${2:-}"
+      if [[ -z "$SLUG" ]]; then
+        release_die "Missing value for --slug"
+      fi
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --)
+      shift
+      break
+      ;;
+    -*)
+      release_error "Unknown argument: $1"
+      usage >&2
+      exit 2
+      ;;
+    *)
+      if [[ -n "$VERSION" ]]; then
+        release_error "Unexpected extra argument: $1"
+        usage >&2
+        exit 2
+      fi
+      VERSION="$1"
+      shift
+      ;;
+  esac
+done
+
+if [[ ! -d "$REPO" ]]; then
+  release_die "Repository directory does not exist: ${REPO}"
+fi
+REPO="$(cd "$REPO" && pwd)"
+
+if [[ -z "$VERSION" ]]; then
+  release_error "Missing version. Pass --version."
+  usage >&2
+  exit 2
+fi
+VERSION="$(release_normalize_version "$VERSION")"
+release_assert_semver "$VERSION"
+
+if [[ -z "$SLUG" ]]; then
+  if [[ -f "${REPO}/.release.env" ]]; then
+    release_load_config "$REPO"
+    SLUG="$RELEASE_CFG_SLUG"
+  else
+    release_die "Missing slug. Pass --slug or add SLUG to ${REPO}/.release.env."
+  fi
+fi
+release_assert_slug "$SLUG"
+
+if [[ -z "$BACKUP_ROOT" ]]; then
+  release_die "Set PRODUCT_BACKUP_DIR or pass --backup-dir. The backup folder is local; do not put Proton credentials in Git or GitHub."
+fi
+
+if [[ ! -d "$BACKUP_ROOT" ]]; then
+  release_error "Backup root does not exist: ${BACKUP_ROOT}"
+  release_error "Mount Proton Drive (or create the local folder) before syncing. This command will not create the root."
+  exit 1
+fi
+BACKUP_ROOT="$(cd "$BACKUP_ROOT" && pwd)"
+
+if [[ -z "$FROM_DIR" ]]; then
+  FROM_DIR="${REPO}/dist"
+fi
+if [[ ! -d "$FROM_DIR" ]]; then
+  release_die "Artifact directory does not exist: ${FROM_DIR}"
+fi
+FROM_DIR="$(cd "$FROM_DIR" && pwd)"
+
+for cmd in cp mkdir find; do
+  release_require_cmd "$cmd"
+done
+release_require_sha256
+
+archive_base="${SLUG}-${VERSION}"
+zip_path="${FROM_DIR}/${archive_base}.zip"
+sha_path="${FROM_DIR}/${archive_base}.zip.sha256"
+bundle_path="${FROM_DIR}/${archive_base}.bundle"
+bundle_sha_path="${FROM_DIR}/${archive_base}.bundle.sha256"
+
+if [[ ! -f "$zip_path" ]]; then
+  release_die "Missing ${archive_base}.zip under ${FROM_DIR}"
+fi
+if [[ ! -f "$sha_path" ]]; then
+  release_die "Missing ${archive_base}.zip.sha256 under ${FROM_DIR}"
+fi
+
+recorded="$(awk 'NR == 1 { print $2; exit }' "$sha_path")"
+recorded="${recorded#\*}"
+if [[ "$recorded" != "$(basename "$zip_path")" ]]; then
+  release_die "Checksum names '${recorded}', expected '$(basename "$zip_path")'."
+fi
+
+release_log "Verifying zip checksum before copy"
+release_sha256_check "$sha_path"
+
+have_bundle=0
+if [[ -f "$bundle_path" || -f "$bundle_sha_path" ]]; then
+  if [[ ! -f "$bundle_path" ]]; then
+    release_die "Found ${archive_base}.bundle.sha256 but missing ${archive_base}.bundle"
+  fi
+  if [[ ! -f "$bundle_sha_path" ]]; then
+    release_die "Found ${archive_base}.bundle but missing ${archive_base}.bundle.sha256"
+  fi
+  bundle_recorded="$(awk 'NR == 1 { print $2; exit }' "$bundle_sha_path")"
+  bundle_recorded="${bundle_recorded#\*}"
+  if [[ "$bundle_recorded" != "$(basename "$bundle_path")" ]]; then
+    release_die "Bundle checksum names '${bundle_recorded}', expected '$(basename "$bundle_path")'."
+  fi
+  release_log "Verifying bundle checksum before copy"
+  release_sha256_check "$bundle_sha_path"
+  have_bundle=1
+fi
+
+dest_dir="${BACKUP_ROOT}/${SLUG}/backups/releases/${VERSION}"
+mkdir -p "$dest_dir"
+
+cp -f "$zip_path" "$sha_path" "$dest_dir/"
+if [[ "$have_bundle" -eq 1 ]]; then
+  cp -f "$bundle_path" "$bundle_sha_path" "$dest_dir/"
+fi
+
+release_log "Verifying zip checksum after copy"
+release_sha256_check "${dest_dir}/$(basename "$sha_path")"
+
+if [[ "$have_bundle" -eq 1 ]]; then
+  release_log "Verifying bundle checksum after copy"
+  release_sha256_check "${dest_dir}/$(basename "$bundle_sha_path")"
+fi
+
+release_log "Copied release files to ${dest_dir}"
